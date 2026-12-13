@@ -139,6 +139,27 @@ def test_coherent_recurrence_layer_count_edges_match_reference(
     check_against_reference(pol, M, T, theta, wl)
 
 
+@pytest.mark.parametrize('pol', POLARIZATIONS)
+def test_dispersive_stack_with_absorbing_exit_matches_reference(pol):
+    # A complex exit angle distinguishes the s and p flux factors. Use unequal
+    # angle, interface and wavelength counts to expose any swapped axes.
+    wl = torch.tensor([460e-9, 730e-9], dtype=torch.float64)
+    theta = torch.tensor([0.0, 0.6, 1.2], dtype=torch.float64)
+    indices = torch.tensor([
+        [1.0, 1.0],
+        [1.48, 1.45],
+        [2.4 + 0.02j, 2.2 + 0.01j],
+        [1.75, 1.70],
+        [1.6 + 0.4j, 1.5 + 0.2j],
+    ], dtype=torch.complex128)
+    thickness = torch.tensor([
+        [np.inf, 80e-9, 105e-9, 150e-9, np.inf],
+        [np.inf, 90e-9, 120e-9, 130e-9, np.inf],
+    ], dtype=torch.float64)
+
+    check_against_reference(pol, indices.expand(2, -1, -1), thickness, theta, wl)
+
+
 @pytest.mark.parametrize(
     ('solver', 'args'),
     [

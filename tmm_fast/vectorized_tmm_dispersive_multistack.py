@@ -156,21 +156,12 @@ def coh_vec_tmm_disp_mstack(pol:str,
             N, _snell_cosines, validate=_validate
         )
 
-
-    theta = 2 * np.pi * torch.einsum('skij,sij->skij', cos_SnellThetas, N)  # [theta,d, lambda]
-    kz_list = torch.einsum('sijk,k->skij', theta, 1 / lambda_vacuum)  # [lambda, theta, d]
-
-    # kz is the z-component of (complex) angular wavevector for the forward-moving
-    # wave. Positive imaginary part means decaying.
-
-    # delta is the total phase accrued by traveling through a given layer.
-    # Only the inner layers accumulate phase. Forming it for the semi-infinite edges as well
-    # would multiply a finite wavevector by an infinite thickness, and while the forward pass
-    # drops those entries, the backward pass of the einsum computes 0 * inf = nan for the
-    # refractive indices of the edge layers.
-    delta = torch.einsum('skij,sj->skij', kz_list[:, :, :, 1:-1], T[:, 1:-1])
-    # Release both full grids before allocating the transfer coefficients.
-    del theta, kz_list
+    # Share n cos(theta) between propagation, interfaces and the s-polarized flux.
+    # Keep 2 pi d / lambda independent of angle. Exclude the infinite edge
+    # thicknesses before multiplying so their gradients never encounter 0 * inf.
+    n_cos = N[:, None] * cos_SnellThetas
+    phase_scale = T[:, None, 1:-1, None] * (2 * np.pi / lambda_vacuum)
+    delta = n_cos[:, :, 1:-1] * phase_scale
 
     # check for opacity. If too much of the optical power is absorbed in a layer
     # it can lead to numerical instability.
@@ -181,36 +172,25 @@ def coh_vec_tmm_disp_mstack(pol:str,
     elif not _validate:
         delta = torch.complex(delta.real, delta.imag.clamp(max=35.))
 
-
-    # t_list and r_list hold the transmission and reflection coefficients from
-    # the Fresnel Equations
-
-    t_list = interface_t_vec(
-        pol, N[:, :-1, :], N[:, 1:, :], None,
-        None, cos_SnellThetas[:, :, :-1, :],
-        cos_SnellThetas[:, :, 1:, :]
-    )
-    r_list = interface_r_vec(
-        pol, N[:, :-1, :], N[:, 1:, :], None,
-        None, cos_SnellThetas[:, :, :-1, :],
-        cos_SnellThetas[:, :, 1:, :]
-    )
-
-    propagation = torch.exp(1j * delta).permute(0, 2, 1, 3)
-    transfer00, transfer10 = _coherent_transfer_column(propagation, r_list, t_list)
+    propagation = torch.exp(1j * delta)
+    del delta, phase_scale
+    diagonal, off_diagonal = _interface_transfer_coefficients(pol, N, cos_SnellThetas, n_cos)
+    transfer00, transfer10 = _coherent_transfer_column(propagation, diagonal, off_diagonal)
 
     # Net complex transmission and reflection amplitudes
     denominator = transfer00 + EPSILON
     r = transfer10 / denominator
     t = denominator.reciprocal()
 
-    # Net transmitted and reflected power, as a proportion of the incoming light
-    # power.
     R = R_from_r_vec(r)
-    T = T_from_t_vec(
-        pol, t, N[:, 0], N[:, -1], None, None,
-        cos_SnellThetas[:, :, 0], cos_SnellThetas[:, :, -1]
-    )
+    if pol == 's':
+        T = _complex_abs_squared(t) * n_cos[:, :, -1].real / n_cos[:, :, 0].real
+    else:
+        # For p polarization the flux uses n * conj(cos(theta)) in lossy media.
+        T = T_from_t_vec(
+            pol, t, N[:, 0], N[:, -1], None, None,
+            cos_SnellThetas[:, :, 0], cos_SnellThetas[:, :, -1]
+        )
 
     if squeezed and r.shape[0] == 1:
         r = torch.reshape(r, (r.shape[1], r.shape[2]))
@@ -231,18 +211,37 @@ def coh_vec_tmm_disp_mstack(pol:str,
         return {'r': r, 't': t, 'R': R, 'T': T}
 
 
-def _coherent_transfer_column(propagation, reflection, transmission):
+def _interface_transfer_coefficients(pol, n, cosines, n_cos):
+    """Return 1/t and r/t for all interfaces in [stack, angle, interface, wavelength] order.
+
+    The common Fresnel denominator cancels in r/t. Both entries share the
+    transmission numerator 2 n_i cos(theta_i) as their denominator.
+    """
+    incoming = n_cos[:, :, :-1]
+    if pol == 's':
+        left = incoming
+        right = n_cos[:, :, 1:]
+    elif pol == 'p':
+        left = n[:, None, 1:] * cosines[:, :, :-1]
+        right = n[:, None, :-1] * cosines[:, :, 1:]
+    else:
+        raise ValueError("Polarization must be 's' or 'p'")
+
+    scale = (2 * incoming).reciprocal()
+    return (left + right) * scale, (left - right) * scale
+
+
+def _coherent_transfer_column(propagation, diagonal, off_diagonal):
     """Apply the transfer product to (1, 0) from the exit medium back to the entrance.
 
     Only the first column determines r and t. Start with the last interface's first
     column, then cross each finite layer and the interface immediately to its left.
     With no finite layers, the last interface is also the first.
     """
-    inverse_t = transmission.reciprocal()
-    diagonal = inverse_t.unbind(-1)
-    off_diagonal = (reflection * inverse_t).unbind(-1)
-    inverse_phase = (propagation + EPSILON).reciprocal().unbind(-1)
-    phase = propagation.unbind(-1)
+    diagonal = diagonal.unbind(-2)
+    off_diagonal = off_diagonal.unbind(-2)
+    inverse_phase = (propagation + EPSILON).reciprocal().unbind(-2)
+    phase = propagation.unbind(-2)
 
     forward, backward = diagonal[-1], off_diagonal[-1]
     for i in reversed(range(len(phase))):
