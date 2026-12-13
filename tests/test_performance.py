@@ -5,8 +5,7 @@ the inputs and outputs on the selected device. NumPy measurements include conver
 for CUDA, transfer to and from the GPU. Reports are written to ``tests/render_output``.
 """
 
-import csv
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib
@@ -19,9 +18,11 @@ import pytest
 import torch
 
 from tmm_fast import coh_tmm, inc_tmm
+from benchmark_report import SUMMARY, Measurement, write_summary
 
 
-BATCH_SIZES = (1, 4, 16, 64)
+CPU_BATCH_SIZES = (1, 4, 16, 64)
+CUDA_BATCH_SIZES = CPU_BATCH_SIZES + (128, 256, 512, 1024, 2048, 4096)
 BACKENDS = ('torch', 'numpy')
 DEVICES = ('cpu',) + (('cuda',) if torch.cuda.is_available() else ())
 MINIMUM_BATCH_EFFICIENCY = 2 / 3
@@ -42,24 +43,6 @@ class Scenario:
     mask: tuple = ()
 
 
-@dataclass(frozen=True)
-class Measurement:
-    scenario: str
-    solver: str
-    backend: str
-    device: str
-    layers: int
-    wavelengths: int
-    angles: int
-    batch_size: int
-    median_seconds: float
-    minimum_seconds: float
-    maximum_seconds: float
-    stacks_per_second: float
-    optical_points_per_second: float
-    samples_seconds: tuple
-
-
 SCENARIOS = (
     Scenario('coherent-balanced', 'coherent', layers=8, wavelengths=64, angles=16),
     Scenario('coherent-spectral', 'coherent', layers=8, wavelengths=256, angles=1),
@@ -74,7 +57,7 @@ SCENARIO_BY_NAME = {scenario.name: scenario for scenario in SCENARIOS}
 
 
 @pytest.fixture(scope='module')
-def measurements():
+def measurements(pytestconfig):
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     results = []
@@ -83,7 +66,10 @@ def measurements():
     finally:
         torch.set_num_threads(previous_threads)
     if results:
-        write_reports(results)
+        RENDER_DIR.mkdir(parents=True, exist_ok=True)
+        summary = write_summary(results, RENDER_DIR)
+        pytestconfig.stash[SUMMARY] = summary
+        plot_reports(results)
 
 
 @pytest.fixture(params=SCENARIO_BY_NAME)
@@ -96,7 +82,7 @@ def backend(request):
     return request.param
 
 
-@pytest.fixture(params=DEVICES)
+@pytest.fixture
 def device(request):
     if request.param == 'cuda':
         return torch.device('cuda', torch.cuda.current_device())
@@ -172,9 +158,50 @@ def check_result(result, scenario, batch_size, backend, device):
             assert torch.isfinite(value).all()
 
 
-@pytest.mark.parametrize('batch_size', BATCH_SIZES, ids=lambda size: f'batch{size}')
-def test_batch_throughput(benchmark, measurements, scenario, backend, device, batch_size):
-    benchmark.group = scenario.name
+def device_batches(devices):
+    for device in devices:
+        sizes = CUDA_BATCH_SIZES if device == 'cuda' else CPU_BATCH_SIZES
+        for size in sizes:
+            yield pytest.param(device, size, id=f'{device}-batch{size}')
+
+
+def saved_result(config, fullname):
+    # Use the runs pytest-benchmark actually loaded for --benchmark-compare,
+    # including custom storage and explicit IDs. Match the entire pytest node ID.
+    session = config.pluginmanager.getplugin('pytest-benchmark')
+    for path, cases in reversed(session.compared_mapping.items()):
+        if fullname in cases:
+            return Path(path).stem, cases[fullname]['stats']['median']
+    return None, None
+
+
+def check_cuda_capacity(results, scenario, backend, device, batch_size):
+    if batch_size in CPU_BATCH_SIZES:
+        return
+    # Live tensors scale with the number of stacks. Prefer an observed peak
+    # from this sweep. For isolated cases budget 16 complex128 layer grids.
+    prior = (m for m in results if m.scenario == scenario.name and m.backend == backend
+             and m.device == 'cuda' and m.peak_cuda_bytes)
+    sample = max(prior, key=lambda m: m.batch_size, default=None)
+    if sample is None:
+        grid_bytes = np.dtype(np.complex128).itemsize * scenario.layers * scenario.angles * scenario.wavelengths
+        per_stack = 16 * grid_bytes
+    else:
+        per_stack = sample.peak_cuda_bytes / sample.batch_size
+    needed = per_stack * batch_size
+    available, _ = torch.cuda.mem_get_info(device)
+    if needed > 0.8 * available:
+        # Cached blocks from smaller batches may be too fragmented to reuse.
+        # Release them before warmup and count only memory actually returned.
+        torch.cuda.empty_cache()
+        available, _ = torch.cuda.mem_get_info(device)
+    if needed > 0.8 * available:
+        pytest.skip(f'Batch {batch_size} for {scenario.name} ({backend}) '
+                    f'needs about {needed / 2**20:.0f} MiB, '
+                    f'exceeding 80% of {available / 2**20:.0f} MiB available on CUDA')
+
+
+def measure_solver(benchmark, scenario, backend, device, batch_size):
     with torch.inference_mode():
         inputs = stack(scenario, batch_size, backend, device)
         call = solver_call(scenario, backend, device, inputs)
@@ -193,12 +220,38 @@ def test_batch_throughput(benchmark, measurements, scenario, backend, device, ba
         )
         check_result(result, scenario, batch_size, backend, device)
 
+
+@pytest.mark.parametrize('device,batch_size', device_batches(DEVICES), indirect=['device'])
+def test_batch_throughput(benchmark, measurements, scenario, backend, device, batch_size, pytestconfig):
+    benchmark.group = f'{scenario.name} / batch {batch_size}'
+    peak_bytes = None
+    if device.type == 'cuda':
+        check_cuda_capacity(measurements, scenario, backend, device, batch_size)
+        initial = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+
+    try:
+        measure_solver(benchmark, scenario, backend, device, batch_size)
+    except torch.cuda.OutOfMemoryError:
+        if device.type != 'cuda':
+            raise
+    else:
+        if device.type == 'cuda':
+            peak_bytes = torch.cuda.max_memory_allocated(device) - initial
+
+    if device.type == 'cuda' and peak_bytes is None:
+        # Leave the exception scope before releasing cached blocks so the failed
+        # solve's traceback no longer holds its input and intermediate tensors.
+        torch.cuda.empty_cache()
+        pytest.skip(f'CUDA out of memory at batch {batch_size} for {scenario.name} ({backend})')
+
     if benchmark.stats is None:  # --benchmark-disable still exercises the solver once.
         return
 
     stats = benchmark.stats
     median = stats['median']
     assert np.isfinite(median) and median > 0
+    baseline, saved_median = saved_result(pytestconfig, benchmark.fullname)
     measurement = Measurement(
         scenario=scenario.name,
         solver=scenario.solver,
@@ -214,26 +267,32 @@ def test_batch_throughput(benchmark, measurements, scenario, backend, device, ba
         stacks_per_second=batch_size / median,
         optical_points_per_second=batch_size * scenario.wavelengths * scenario.angles / median,
         samples_seconds=tuple(stats['data']),
+        peak_cuda_bytes=peak_bytes,
+        baseline=baseline,
+        saved_speedup=saved_median / median if saved_median else None,
     )
     benchmark.extra_info.update(
         solver=scenario.solver, layers=scenario.layers, wavelengths=scenario.wavelengths,
         angles=scenario.angles, stacks_per_second=measurement.stacks_per_second,
         optical_points_per_second=measurement.optical_points_per_second,
+        peak_cuda_bytes=peak_bytes,
+        baseline=baseline, saved_speedup=measurement.saved_speedup,
     )
     print(f'\n{scenario.name}, {backend}/{device}, batch {batch_size}: '
           f'{median * 1e3:.3f} ms, {measurement.stacks_per_second:.1f} stacks/s')
     measurements.append(measurement)
-    check_batch_efficiency(measurements, scenario.name, backend, device.type)
+    if batch_size in CPU_BATCH_SIZES:
+        check_batch_efficiency(measurements, scenario.name, backend, device.type)
 
 
 def check_batch_efficiency(measurements, scenario, backend, device):
     # A filtered run may omit any batch size. Check each group once it is complete.
     rates = {m.batch_size: m.stacks_per_second for m in measurements
              if (m.scenario, m.backend, m.device) == (scenario, backend, device)}
-    if len(rates) != len(BATCH_SIZES):
+    if not all(size in rates for size in CPU_BATCH_SIZES):
         return
     single = rates[1]
-    best = max(BATCH_SIZES[1:], key=rates.get)
+    best = max(CPU_BATCH_SIZES[1:], key=rates.get)
     assert rates[best] >= single * MINIMUM_BATCH_EFFICIENCY, (
         f'{scenario} with {backend} inputs on {device} lost more than '
         f'{1 - MINIMUM_BATCH_EFFICIENCY:.0%} of singleton per-stack throughput when batched: '
@@ -241,38 +300,7 @@ def check_batch_efficiency(measurements, scenario, backend, device):
     )
 
 
-def write_reports(results):
-    RENDER_DIR.mkdir(parents=True, exist_ok=True)
-    csv_path = RENDER_DIR / 'performance_results.csv'
-    summaries = []
-    for result in results:
-        summary = asdict(result)
-        summary.pop('samples_seconds')
-        summaries.append(summary)
-    fieldnames = list(summaries[0])
-    with csv_path.open('w', newline='', encoding='utf-8') as output:
-        writer = csv.DictWriter(output, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(summaries)
-
-    raw_path = RENDER_DIR / 'performance_samples.csv'
-    raw_fieldnames = ['scenario', 'solver', 'backend', 'device', 'batch_size',
-                      'round', 'seconds']
-    with raw_path.open('w', newline='', encoding='utf-8') as output:
-        writer = csv.DictWriter(output, fieldnames=raw_fieldnames)
-        writer.writeheader()
-        for result in results:
-            for round_number, seconds in enumerate(result.samples_seconds, 1):
-                writer.writerow({
-                    'scenario': result.scenario,
-                    'solver': result.solver,
-                    'backend': result.backend,
-                    'device': result.device,
-                    'batch_size': result.batch_size,
-                    'round': round_number,
-                    'seconds': seconds,
-                })
-
+def plot_reports(results):
     plot_measurements(results, 'median_seconds', 'Median runtime [ms]',
                       'performance_runtime.png', scale=1e3)
     plot_measurements(results, 'stacks_per_second', 'Throughput [stacks s⁻¹]',
@@ -281,7 +309,6 @@ def write_reports(results):
                 'Runtime ratio, NumPy/Torch', 'performance_numpy_overhead.png')
     plot_ratios(results, {backend: ((backend, 'cpu'), (backend, 'cuda')) for backend in BACKENDS},
                 'Speedup, CPU/GPU runtime [×]', 'performance_gpu_speedup.png')
-    print(f'\nPerformance reports written to {RENDER_DIR}')
 
 
 def subplot_grid():
@@ -291,9 +318,13 @@ def subplot_grid():
 
 def finish_plot(figure, axes, ylabel, filename):
     for axis in axes:
+        if not axis.axison:
+            continue
+        sizes = sorted({size for line in axis.lines if line.get_marker() == 'o'
+                        for size in line.get_xdata()})
         axis.set_xscale('log', base=2)
-        axis.set_xticks(BATCH_SIZES)
-        axis.set_xticklabels(BATCH_SIZES)
+        axis.set_xticks(sizes)
+        axis.set_xticklabels(sizes, rotation=35 if len(sizes) > 4 else 0)
         axis.grid(True, which='both', alpha=.25)
         axis.set_xlabel('Batch size [stacks]')
         axis.set_ylabel(ylabel)
@@ -348,15 +379,12 @@ def plot_ratios(results, pairs, ylabel, filename):
     for axis, scenario in zip(axes, SCENARIOS):
         for label, (numerator, denominator) in pairs.items():
             ratios = {}
-            for batch in BATCH_SIZES:
+            for batch in CUDA_BATCH_SIZES:
                 top = medians.get((scenario.name, *numerator, batch))
                 bottom = medians.get((scenario.name, *denominator, batch))
                 if top is not None and bottom is not None:
                     ratios[batch] = top / bottom
             if ratios:
-                formatted = ', '.join(f'batch {size}: {ratio:.2f}x'
-                                      for size, ratio in ratios.items())
-                print(f'{ylabel}, {scenario.name}, {label}: {formatted}')
                 axis.plot(list(ratios), list(ratios.values()), marker='o', label=label)
         if not axis.has_data():
             axis.axis('off')

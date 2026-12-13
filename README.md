@@ -95,21 +95,49 @@ python -m pytest tests/test_performance.py --benchmark-only --benchmark-save=bas
 python -m pytest tests/test_performance.py --benchmark-only --benchmark-compare
 ```
 
-`--benchmark-compare` uses the latest saved run in `.benchmarks/`. To time a subset,
-add a filter such as `-k "mixed-coherence and torch and batch4"`. The existing
+`--benchmark-compare` uses the latest saved run in `.benchmarks/`. Select a particular
+run with its ID, e.g. `--benchmark-compare=0006`. To time a subset, add a filter such
+as `-k "mixed-coherence and torch and cuda"`. The existing
 `--run-performance` flag and `TMM_FAST_RUN_PERFORMANCE=1` also enable benchmarks
 alongside the regular tests.
 
 The suite covers four coherent workloads, an incoherent stack and a mixed-coherence
-stack at batch sizes 1, 4, 16 and 64. Each case uses one Torch thread, two warmups
-and five timed solves. Torch inputs stay on the selected device. NumPy timings include
-conversion and, when CUDA is available, transfers to and from the GPU. CUDA calls
-finish before the timer stops.
+stack. CPU and CUDA both run batches of 1, 4, 16 and 64 stacks. CUDA also runs
+**128, 256, 512, 1024, 2048 and 4096** when memory permits. Each case uses one Torch thread,
+two warmups and five timed solves. Torch inputs stay on the selected device. NumPy
+timings include conversion and, on CUDA, transfers in both directions. Each CUDA
+solve finishes before the timer stops.
 
-Each timed run writes summary and sample CSV files and plots to `tests/render_output/`.
-The pytest-benchmark table counts solver calls per second. The CSV and benchmark JSON
-also report stacks and optical points per second based on the median. For each complete
-batch sweep, the best batched throughput must reach two thirds of single-stack throughput.
+For batches above 64 the suite estimates memory from the largest completed batch
+for the same workload and input type, or budgets 16 complex128 layer grids for an
+isolated case. If the estimate exceeds 80% of free CUDA memory, the suite releases
+unused cached blocks before warmup and checks again. It skips the case if the
+estimate still exceeds that limit or a CUDA allocation fails. Use `-rs` to see skip reasons.
+
+The pytest-benchmark tables group timings by workload and batch size. Use
+`--benchmark-columns=median,rounds` for compact tables. The plugin's OPS counts
+solver calls per second. The terminal summary and `tests/render_output/performance_summary.txt`
+give one table per batch size, using median time per call.
+
+| Metric | Calculation |
+| --- | --- |
+| Stacks/s | Batch size divided by median seconds |
+| Points/s | Stacks/s × wavelengths × angles |
+| Saved | Saved median divided by current median for the same pytest case |
+| GPU | CPU median divided by CUDA median with the same input type |
+| NumPy | Percentage change in median time relative to Torch on the same device |
+| Gain | Stacks/s divided by stacks/s at batch 1 for the same workload, device and input type |
+| Efficiency | Gain divided by batch size, expressed as a percentage |
+
+A dash indicates no matching comparison. For each CUDA workload and input type,
+the summary reports peak throughput and the first batch from which all measured
+rates stay within 5% of that peak. This plateau estimate requires at least two
+larger measured batches. The regression check uses the original sweep through 64
+and requires the best batched rate to reach two thirds of the single-stack rate.
+
+The same directory contains `performance_results.csv` with these metrics and peak
+CUDA allocations in bytes, `performance_samples.csv` with individual timings, and
+plots of runtime, throughput, NumPy overhead and GPU speedup.
 
 ## Unified functionality of tmm_fast: Sponge PyTorch functionality for free
 Parallelized computation of reflection and transmission for coherent light spectra that traverse

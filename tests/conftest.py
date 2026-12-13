@@ -4,6 +4,22 @@ from pathlib import Path
 
 import pytest
 
+from benchmark_report import SUMMARY, group_by_batch
+
+
+@pytest.hookimpl(optionalhook=True, hookwrapper=True)
+def pytest_benchmark_group_stats(group_by):
+    """Keep solver batches separate even with a custom --benchmark-group-by."""
+    outcome = yield
+    outcome.force_result(group_by_batch(outcome.get_result(), group_by))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_terminal_summary(terminalreporter, config):
+    if SUMMARY in config.stash and not config.getoption('benchmark_quiet', default=False):
+        terminalreporter.section('tmm_fast performance summary')
+        terminalreporter.write_line(config.stash[SUMMARY])
+
 
 @pytest.fixture(scope='session', autouse=True)
 def cuda_runtime_path():
