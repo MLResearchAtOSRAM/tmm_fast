@@ -1,7 +1,8 @@
 import torch
 import numpy as np
-from .vectorized_tmm_dispersive_multistack import coh_vec_tmm_disp_mstack as coh_tmm
 from .vectorized_tmm_dispersive_multistack import (
+    _coherent_response,
+    select_forward_cosines,
     SnellLaw_vectorized,
     SnellLaw_cosines_vectorized,
     converter2torch,
@@ -78,12 +79,9 @@ def inc_vec_tmm_disp_lstack(
         The remaining entries are included only when `return_intermediates=True`:
         "L": torch.Tensor or np.ndarray
             Interface matrices see Byrnes Eq. 28
-        'coh_tmm_f': dict
-            Forward result for the coherent substacks in order. The dict contains the
-            results of a normal coherent stack
-        'coh_tmm_b': torch.Tensor
-            Backward result for the coherent substacks in order. The dict contains the
-            results of a normal coherent stack
+        'coh_tmm_f', 'coh_tmm_b': lists of dicts
+            Forward and backward coherent results in mask order. Both directions
+            share the same Snell grid, interface terms and propagation phases.
         'P': torch.Tensor or np.ndarray
             Absorption in the incoherent layers
         'th_list': torch.Tensor or np.ndarray
@@ -158,16 +156,10 @@ def inc_vec_tmm_disp_lstack(
     for position, layers in zip(np.flatnonzero(gaps > 1), mask):
         span = slice(layers[0] - 1, layers[-1] + 2)
         indices = N[:, span]
-        thickness = D[:, span].clone()
-        thickness[:, 0] = thickness[:, -1] = np.inf
-        sub_cosines = cosines[:, :, span]
-        forward = coh_tmm(
-            pol, indices, thickness, theta, lambda_vacuum, device,
-            _validate=False, _snell_cosines=sub_cosines,
-        )
-        backward = coh_tmm(
-            pol, indices.flip(1), thickness.flip(1), theta, lambda_vacuum, device,
-            _validate=False, _snell_cosines=sub_cosines.flip(2),
+        sub_cosines = select_forward_cosines(indices, cosines[:, :, span], validate=False)
+        forward, backward = _coherent_response(
+            pol, indices, D[:, span], lambda_vacuum, sub_cosines,
+            validate=False, bidirectional=True,
         )
         powers[position] = forward['T'], backward['T'], forward['R'], backward['R']
         if return_intermediates:

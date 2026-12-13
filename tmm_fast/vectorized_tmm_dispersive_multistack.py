@@ -130,7 +130,6 @@ def coh_vec_tmm_disp_mstack(pol:str,
     if timer:
         push_time = time.time() - starttime
     num_layers = T.shape[1]
-    num_stacks = T.shape[0]
     num_angles = Theta.shape[0] if Theta.ndim == 1 else Theta.shape[1]
     num_wavelengths = lambda_vacuum.shape[0]
     # Keep a shared index batch small until the phase calculation introduces thicknesses.
@@ -159,95 +158,94 @@ def coh_vec_tmm_disp_mstack(pol:str,
             N, _snell_cosines, validate=_validate
         )
 
-    # Share n cos(theta) between propagation, interfaces and the s-polarized flux.
-    # Keep 2 pi d / lambda independent of angle. Exclude the infinite edge
-    # thicknesses before multiplying so their gradients never encounter 0 * inf.
-    n_cos = N[:, None] * cos_SnellThetas
-    phase_scale = T[:, None, 1:-1, None] * (2 * np.pi / lambda_vacuum)
-    delta = n_cos[:, :, 1:-1] * phase_scale
+    result = _coherent_response(
+        pol, N, T, lambda_vacuum, cos_SnellThetas, validate=_validate
+    )
+    if squeezed:
+        result = {key: value.squeeze(0) for key, value in result.items()}
+    if return_numpy:
+        result = {key: converter2numpy(value) for key, value in result.items()}
+    if timer:
+        return result, [push_time, time.time() - starttime]
+    return result
 
-    # check for opacity. If too much of the optical power is absorbed in a layer
-    # it can lead to numerical instability.
-    if _validate and torch.any(delta.imag > 35.):
+
+def _coherent_response(pol, n, thickness, wavelengths, cosines, *, validate, bidirectional=False):
+    """Solve a coherent stack with already-selected boundary cosines.
+
+    Embedded stacks use the same phase factors and Fresnel numerators in both
+    directions. Only the incident side of each interface and the order change.
+    """
+    n_cos = n[:, None] * cosines
+    # Exclude the edge thicknesses before multiplying to keep infinities out of autograd.
+    phase_scale = thickness[:, None, 1:-1, None] * (2 * np.pi / wavelengths)
+    delta = n_cos[:, :, 1:-1] * phase_scale
+    if not validate or torch.any(delta.imag > 35.):
         delta = torch.complex(delta.real, delta.imag.clamp(max=35.))
-        warn('Opacity warning. The imaginary part of the phase thickness is clamped to 35 for numerical stability.\n'+
-             'You might encounter problems with gradient computation...')
-    elif not _validate:
-        delta = torch.complex(delta.real, delta.imag.clamp(max=35.))
+        if validate:
+            warn('Opacity warning. The imaginary part of the phase thickness is clamped to 35 for numerical stability.\n'
+                 'You might encounter problems with gradient computation...')
 
     propagation = torch.exp(1j * delta)
     del delta, phase_scale
-    diagonal, off_diagonal = _interface_transfer_coefficients(pol, N, cos_SnellThetas, n_cos)
-    transfer00, transfer10 = _coherent_transfer_column(propagation, diagonal, off_diagonal)
-    # A bare interface has no propagation step to introduce the thickness batch.
-    if num_layers == 2:
-        transfer00 = transfer00.expand(num_stacks, -1, -1)
-
-    # Net complex transmission and reflection amplitudes
-    denominator = transfer00 + EPSILON
-    r = transfer10 / denominator
-    t = denominator.reciprocal()
-
-    R = R_from_r_vec(r)
+    diagonal, off_diagonal = _interface_transfer_coefficients(pol, n, cosines, n_cos)
     if pol == 's':
-        T = _complex_abs_squared(t) * n_cos[:, :, -1].real / n_cos[:, :, 0].real
+        flux_in, flux_out = n_cos[:, :, 0].real, n_cos[:, :, -1].real
     else:
-        # For p polarization the flux uses n * conj(cos(theta)) in lossy media.
-        T = T_from_t_vec(
-            pol, t, N[:, 0], N[:, -1], None, None,
-            cos_SnellThetas[:, :, 0], cos_SnellThetas[:, :, -1]
-        )
+        # Lossy media require the conjugated cosine for p-polarized power.
+        flux_in = (n[:, None, 0] * cosines[:, :, 0].conj()).real
+        flux_out = (n[:, None, -1] * cosines[:, :, -1].conj()).real
 
-    if squeezed and r.shape[0] == 1:
-        r = torch.reshape(r, (r.shape[1], r.shape[2]))
-        R = torch.reshape(R, (R.shape[1], R.shape[2]))
-        T = torch.reshape(T, (T.shape[1], T.shape[2]))
-        t = torch.reshape(t, (t.shape[1], t.shape[2]))
+    if bidirectional:
+        # Each interface contributes 1/(2 n_i cos(theta_i)) on its incident side.
+        # Every interior layer supplies this factor exactly once in either direction.
+        # Attach it to propagation so only the entrance factor depends on direction.
+        scale = (2 * n_cos).reciprocal()
+        interior = scale[:, :, 1:-1]
+        inverse_phase = ((propagation + EPSILON).reciprocal() * interior).unbind(2)
+        phase = (propagation * interior).unbind(2)
+        del propagation
+        forward = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal)
+        backward = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal, reverse=True)
+        del phase, inverse_phase, diagonal, off_diagonal
+        forward = _coherent_result(forward, flux_in, flux_out, scale[:, :, 0])
+        backward = _coherent_result(backward, flux_out, flux_in, scale[:, :, -1])
+        return forward, backward
 
-    if return_numpy:
-        r = converter2numpy(r)
-        t = converter2numpy(t)
-        R = converter2numpy(R)
-        T = converter2numpy(T)
-
-    if timer:
-        total_time = time.time() - starttime
-        return {'r': r, 't': t, 'R': R, 'T': T}, [push_time, total_time]
-    else:
-        return {'r': r, 't': t, 'R': R, 'T': T}
+    scale = (2 * n_cos[:, :, :-1]).reciprocal()
+    diagonal = diagonal * scale
+    off_diagonal = off_diagonal * scale
+    del scale
+    if n.shape[1] == 2:
+        # A bare interface has no propagation step to introduce the thickness batch.
+        diagonal = diagonal.expand(thickness.shape[0], -1, -1, -1)
+    phase = propagation.unbind(2)
+    inverse_phase = (propagation + EPSILON).reciprocal().unbind(2)
+    column = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal)
+    return _coherent_result(column, flux_in, flux_out)
 
 
 def _interface_transfer_coefficients(pol, n, cosines, n_cos):
-    """Return 1/t and r/t for all interfaces in [stack, angle, interface, wavelength] order.
-
-    The common Fresnel denominator cancels in r/t. Both entries share the
-    transmission numerator 2 n_i cos(theta_i) as their denominator.
-    """
-    incoming = n_cos[:, :, :-1]
+    """Shared numerators of 1/t and r/t, before division by 2 n_i cos(theta_i)."""
     if pol == 's':
-        left = incoming
+        left = n_cos[:, :, :-1]
         right = n_cos[:, :, 1:]
     elif pol == 'p':
         left = n[:, None, 1:] * cosines[:, :, :-1]
         right = n[:, None, :-1] * cosines[:, :, 1:]
     else:
         raise ValueError("Polarization must be 's' or 'p'")
-
-    scale = (2 * incoming).reciprocal()
-    return (left + right) * scale, (left - right) * scale
+    return left + right, left - right
 
 
-def _coherent_transfer_column(propagation, diagonal, off_diagonal):
-    """Apply the transfer product to (1, 0) from the exit medium back to the entrance.
-
-    Only the first column determines r and t. Start with the last interface's first
-    column, then cross each finite layer and the interface immediately to its left.
-    With no finite layers, the last interface is also the first.
-    """
-    diagonal = diagonal.unbind(-2)
-    off_diagonal = off_diagonal.unbind(-2)
-    inverse_phase = (propagation + EPSILON).reciprocal().unbind(-2)
-    phase = propagation.unbind(-2)
+def _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal, reverse=False):
+    """Apply the transfer product to (1, 0) from the exit medium back to the entrance."""
+    diagonal = diagonal.unbind(2)
+    off_diagonal = off_diagonal.unbind(2)
+    if reverse:
+        # Reverse tuples of layer views, without flipping the underlying tensors.
+        diagonal, off_diagonal = diagonal[::-1], off_diagonal[::-1]
+        phase, inverse_phase = phase[::-1], inverse_phase[::-1]
 
     forward, backward = diagonal[-1], off_diagonal[-1]
     for i in reversed(range(len(phase))):
@@ -257,7 +255,21 @@ def _coherent_transfer_column(propagation, diagonal, off_diagonal):
             diagonal[i] * forward + off_diagonal[i] * backward,
             off_diagonal[i] * forward + diagonal[i] * backward,
         )
-    return forward, backward
+
+    # Reversing each interface negates its off-diagonal entries. The sign
+    # changes cancel in the product except on the reflected amplitude.
+    return forward, -backward if reverse else backward
+
+
+def _coherent_result(column, flux_in, flux_out, scale=None):
+    forward, backward = column
+    if scale is not None:
+        forward, backward = forward * scale, backward * scale
+    denominator = forward + EPSILON
+    r = backward / denominator
+    t = denominator.reciprocal()
+    return {'r': r, 't': t, 'R': R_from_r_vec(r),
+            'T': _complex_abs_squared(t) * flux_out / flux_in}
 
 
 def _snell_sines(n, th):
@@ -350,39 +362,32 @@ def select_forward_angles(n, angles, cosines=None, validate=True):
     boundaries. When cosines are already available, update them with the angle branch so both
     representations remain consistent.
     """
-    angles = angles.clone()
-    cosines = None if cosines is None else cosines.clone()
-    for layer in (0, -1):
-        layer_cosines = None if cosines is None else cosines[:, :, layer]
-        backward = is_not_forward_angle(
-            n[:, layer], angles[:, :, layer], layer_cosines, validate=validate
-        )
-        angles[:, :, layer] = torch.where(
-            backward, pi - angles[:, :, layer], angles[:, :, layer]
-        )
-        if cosines is not None:
-            cosines[:, :, layer] = torch.where(
-                backward, -cosines[:, :, layer], cosines[:, :, layer]
-            )
-    return angles, cosines
+    return _select_boundaries(n, angles, cosines, validate)
 
 
 def select_forward_cosines(n, cosines, validate=True):
     """Cosine-only counterpart of :func:`select_forward_angles`.
 
-    Reversing a coherent substack can make a previously forward boundary cosine point
-    backwards. Checking the first and last layer here lets parent Snell cosines be reused for
-    forward and backward substack calculations without recreating angles.
+    A coherent substack may have internal layers of its parent as boundaries.
+    Check their branches once for both directions without recreating angles.
     """
-    cosines = cosines.clone()
-    for layer in (0, -1):
-        backward = is_not_forward_angle(
-            n[:, layer], None, cosines[:, :, layer], validate=validate
-        )
-        cosines[:, :, layer] = torch.where(
-            backward, -cosines[:, :, layer], cosines[:, :, layer]
-        )
-    return cosines
+    return _select_boundaries(n, None, cosines, validate)[1]
+
+
+def _select_boundaries(n, angles, cosines, validate):
+    # A strided view selects the two edges in one pass, so each validation
+    # reduction synchronizes with the GPU once for both boundaries.
+    edges = slice(None, None, max(1, n.shape[1] - 1))
+    theta = None if angles is None else angles[:, :, edges]
+    cosine = None if cosines is None else cosines[:, :, edges]
+    backward = is_not_forward_angle(n[:, edges], theta, cosine, validate=validate)
+    if angles is not None:
+        angles = angles.clone()
+        angles[:, :, edges] = torch.where(backward, pi - theta, theta)
+    if cosines is not None:
+        cosines = cosines.clone()
+        cosines[:, :, edges] = torch.where(backward, -cosine, cosine)
+    return angles, cosines
 
 
 def is_not_forward_angle(n, theta, cos_theta=None, validate=True):
@@ -394,8 +399,8 @@ def is_not_forward_angle(n, theta, cos_theta=None, validate=True):
     lossy waves the forward branch decays along +z; for propagating waves it has a positive
     Poynting vector. See Byrnes, arXiv:1603.02720, appendix D.
     """
-    # n = [lambda]
-    # theta = [theta, lambda]
+    # n has shape [stack, wavelength] or [stack, boundary, wavelength].
+    # The angle axis is inserted after stack for either representation.
 
     diagnostic_angle = theta
     if validate and not (n.real * n.imag >= 0).all():

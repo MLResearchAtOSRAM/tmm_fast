@@ -105,4 +105,39 @@ def test_shared_optics_stay_singleton_through_coherent_substacks(monkeypatch):
     n, d, theta, wl = inputs()
     solve('s', n, d, None, theta, wl)
     solve('s', n, d, [[2]], theta, wl)
-    assert sizes == [(1, 1, 1)] * 3
+    # One coefficient grid for the standalone solve and one for both substack directions.
+    assert sizes == [(1, 1, 1)] * 2
+
+
+@pytest.mark.parametrize('device', DEVICES)
+@pytest.mark.parametrize('pol', ['s', 'p'])
+@pytest.mark.parametrize('shared', [False, True])
+def test_bidirectional_substack_matches_independent_solves(device, pol, shared):
+    """Compare complex amplitudes, powers and gradients for unequal absorbing media."""
+    n, d, theta, wl = inputs(device)
+    if not shared:
+        n = n.repeat(len(d), 1, 1)
+        n[1:, 2] += .2
+    n[:, 5] += .01j
+    n.requires_grad_()
+    d.requires_grad_()
+    result = solve(pol, n, d, [[2, 3, 4]], theta, wl)
+    actual = (result['coh_tmm_f'][0], result['coh_tmm_b'][0])
+
+    # Keep the tangential wavevector of the parent stack in both directions.
+    cosines = coherent.SnellLaw_cosines_vectorized(n, theta.to(n.dtype))[:, :, 1:6]
+    indices = n[:, 1:6]
+    thickness = d[:, 1:6] * 1e-9
+    thickness[:, 0] = thickness[:, -1] = np.inf
+    expected = (
+        coh_tmm(pol, indices, thickness, theta, wl, _validate=False, _snell_cosines=cosines),
+        coh_tmm(pol, indices.flip(1), thickness.flip(1), theta, wl,
+                _validate=False, _snell_cosines=cosines.flip(2)),
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
+
+    def gradients(pair):
+        loss = sum((x['R'] + .7 * x['T'] + x['r'].real + x['t'].imag).sum() for x in pair)
+        return torch.autograd.grad(loss, (n, d))
+
+    torch.testing.assert_close(gradients(actual), gradients(expected), rtol=1e-9, atol=1e-11)

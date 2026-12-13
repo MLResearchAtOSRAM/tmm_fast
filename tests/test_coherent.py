@@ -339,6 +339,44 @@ def test_forward_angle_diagnostics_are_formatted_only_on_failure(monkeypatch):
     assert not result.any()
 
 
+@pytest.mark.parametrize('layers', [2, 5])
+def test_boundary_branches_are_checked_together(monkeypatch, layers):
+    n = torch.ones((1, layers, 2), dtype=torch.complex128)
+    angles = torch.zeros((1, 2, layers, 2), dtype=torch.complex128)
+    angles[:, 0, 0] = np.pi
+    angles[:, 1, -1] = np.pi
+    if layers > 2:
+        angles[:, :, 1] = np.pi  # Interior branches must be untouched.
+    cosines = angles.cos()
+    expected = angles.clone()
+    expected[:, :, (0, -1)] = 0
+    calls = []
+    original = coherent_module.is_not_forward_angle
+
+    def record(indices, *args, **kwargs):
+        calls.append(indices.shape)
+        return original(indices, *args, **kwargs)
+
+    monkeypatch.setattr(coherent_module, 'is_not_forward_angle', record)
+    selected, selected_cos = coherent_module.select_forward_angles(n, angles, cosines)
+    direct = coherent_module.select_forward_cosines(n, cosines)
+    torch.testing.assert_close(selected, expected)
+    torch.testing.assert_close(selected_cos, expected.cos())
+    torch.testing.assert_close(direct, expected.cos())
+    assert calls == [(1, 2, 2)] * 2
+    assert angles[0, 0, 0, 0] == np.pi
+    assert cosines[0, 1, -1, 0] == -1
+
+
+@pytest.mark.parametrize('edge', [0, -1])
+def test_boundary_validation_rejects_gain_at_either_edge(edge):
+    n = torch.ones((1, 4, 2), dtype=torch.complex128)
+    n[:, edge] -= .1j
+    cosines = torch.ones((1, 3, 4, 2), dtype=torch.complex128)
+    with pytest.raises(AssertionError, match='materials with gain'):
+        coherent_module.select_forward_cosines(n, cosines)
+
+
 def test_invalid_forward_angle_keeps_detailed_diagnostics():
     n = torch.tensor([[-1 + 1j]], dtype=torch.complex128)
     theta = torch.zeros((1, 1, 1), dtype=torch.complex128)
