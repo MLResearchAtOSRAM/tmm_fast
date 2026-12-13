@@ -38,6 +38,9 @@ def coh_vec_tmm_disp_mstack(pol:str,
         S is the number of multi-layer thin films, L is the number of layers for each thin film, W is the number of
         wavelength considered. Note that the first and last layer must feature real valued refractive indicies, i.e.
         imag(N[:, 0, :]) = 0 and imag(N[:, -1, :]) = 0.
+        For a thickness sweep, pass [1 x L x W] or [1 x L] to share one set of indices
+        across all S thickness rows. With common incidence angles, Snell and Fresnel
+        quantities are then computed just once per call.
         
     T : Tensor or array
         Layer thicknesses in metres for the individual thin-film stacks.
@@ -130,17 +133,17 @@ def coh_vec_tmm_disp_mstack(pol:str,
     num_stacks = T.shape[0]
     num_angles = Theta.shape[0] if Theta.ndim == 1 else Theta.shape[1]
     num_wavelengths = lambda_vacuum.shape[0]
-    # a dispersionless N holds no wavelength axis yet, repeat it across the spectrum. This has
-    # to happen before check_inputs, which expects the full [S x L x W].
+    # Keep a shared index batch small until the phase calculation introduces thicknesses.
     if N.ndim == 2:
-        N = N.unsqueeze(-1).repeat(1, 1, num_wavelengths)
+        N = N.unsqueeze(-1).expand(-1, -1, num_wavelengths)
     if _validate:
         check_inputs(N, T, lambda_vacuum, Theta)
 
     # The numerical core uses cos(theta) everywhere: in kz, the Fresnel coefficients, and
     # transmitted power. It therefore does not need to construct theta with asin. The private
     # angle argument remains as a compatibility fallback for older internal callers.
-    snell_shape = (num_stacks, num_angles, num_layers, num_wavelengths)
+    optical_stacks = Theta.shape[0] if Theta.ndim == 3 else N.shape[0]
+    snell_shape = (optical_stacks, num_angles, num_layers, num_wavelengths)
     if _snell_thetas is not None:
         assert _snell_thetas.shape == snell_shape
     if _snell_cosines is None:
@@ -176,6 +179,9 @@ def coh_vec_tmm_disp_mstack(pol:str,
     del delta, phase_scale
     diagonal, off_diagonal = _interface_transfer_coefficients(pol, N, cos_SnellThetas, n_cos)
     transfer00, transfer10 = _coherent_transfer_column(propagation, diagonal, off_diagonal)
+    # A bare interface has no propagation step to introduce the thickness batch.
+    if num_layers == 2:
+        transfer00 = transfer00.expand(num_stacks, -1, -1)
 
     # Net complex transmission and reflection amplitudes
     denominator = transfer00 + EPSILON
@@ -613,8 +619,10 @@ def check_inputs(N, T, lambda_vacuum, theta):
     assert N.ndim == 3, 'N is not of shape [S x L x W] (3d), as it is of dimension ' + str(N.ndim)
     # check the dimensionalities of T:
     assert T.ndim == 2, 'T is not of shape [S x L] (2d), as it is of dimension ' + str(T.ndim)
-    assert T.shape[0] == N.shape[0], 'The number of thin-films (first dimension) of N and T must coincide, \
-    \nfound N.shape=' + str(N.shape) + ' and T.shape=' + str(T.shape) + ' instead!'
+    assert N.shape[0] in (1, T.shape[0]), (
+        f'N must have one shared row or one row per thickness stack, found N.shape={N.shape} '
+        f'and T.shape={T.shape}'
+    )
     assert T.shape[1] == N.shape[1], 'The number of thin-film layers (second dimension) of N and T must coincide, \
     \nfound N.shape=' + str(N.shape) + ' and T.shape=' + str(T.shape) + ' instead!'
     assert N.shape[1] >= 2, ('A stack must contain at least an injection and an '
@@ -626,9 +634,9 @@ def check_inputs(N, T, lambda_vacuum, theta):
         + str(tuple(theta.shape))
     )
     if theta.ndim == 3:
-        assert theta.shape[0] == N.shape[0], (
-            'The first dimension of a Theta grid must match the number of stacks, found '
-            + str(tuple(theta.shape)) + ' and N.shape=' + str(tuple(N.shape))
+        assert theta.shape[0] in (N.shape[0], T.shape[0]), (
+            f'Theta grid must match the index or thickness batch, found theta.shape={theta.shape}, '
+            f'N.shape={N.shape} and T.shape={T.shape}'
         )
         assert theta.shape[2] == N.shape[2], (
             'The last dimension of a Theta grid must match the wavelengths, found '

@@ -53,6 +53,7 @@ class Measurement:
     peak_cuda_bytes: Optional[int] = None
     baseline: Optional[str] = None
     saved_speedup: Optional[float] = None
+    index_mode: str = 'repeated'
 
 
 def summary_rows(results):
@@ -62,10 +63,14 @@ def summary_rows(results):
         single = times.get((m.scenario, m.backend, m.device, 1))
         cpu = times.get((m.scenario, m.backend, 'cpu', m.batch_size))
         torch_time = times.get((m.scenario, 'torch', m.device, m.batch_size))
+        repeated = None
+        if m.index_mode == 'shared':
+            repeated = times.get((m.scenario.removesuffix('-shared'), m.backend, m.device, m.batch_size))
         row = asdict(m)
         row.pop('samples_seconds')
         row.update(
             median_ms=1000 * m.median_seconds,
+            shared_speedup=repeated / m.median_seconds if repeated else None,
             gpu_speedup=cpu / m.median_seconds if m.device == 'cuda' and cpu else None,
             numpy_overhead_percent=(100 * (m.median_seconds / torch_time - 1)
                                     if m.backend == 'numpy' and torch_time else None),
@@ -94,6 +99,7 @@ def format_summary(results, rows):
     lines = [
         'Solver throughput (medians). Each table uses a single batch size.',
         'Saved = saved/current time. GPU = CPU/CUDA time. NumPy = overhead vs Torch.',
+        'Shared = repeated/shared time for the same thickness sweep.',
         'Gain = throughput vs batch 1. Efficiency = gain / batch size. - = no comparison.',
     ]
     baselines = sorted({m.baseline for m in results if m.baseline})
@@ -108,13 +114,14 @@ def format_summary(results, rows):
         if row['batch_size'] != previous:
             previous = row['batch_size']
             lines.extend(['', f'Batch {previous}',
-                          'Scenario            Input/Device  Median ms    Stacks/s      Points/s'
-                          '    Saved      GPU     NumPy     Gain  Efficiency'])
+                          'Scenario                    Input/Device  Median ms    Stacks/s      Points/s'
+                          '    Saved   Shared      GPU     NumPy     Gain  Efficiency'])
         case = f"{row['backend']}/{row['device']}"
         lines.append(
-            f"{row['scenario']:<19} {case:<11} {row['median_ms']:>10.3f} "
+            f"{row['scenario']:<27} {case:<11} {row['median_ms']:>10.3f} "
             f"{row['stacks_per_second']:>11,.1f} {row['optical_points_per_second']:>13,.0f} "
-            f"{fmt(row['saved_speedup'], '.2f', 'x'):>8} {fmt(row['gpu_speedup'], '.2f', 'x'):>8} "
+            f"{fmt(row['saved_speedup'], '.2f', 'x'):>8} {fmt(row['shared_speedup'], '.2f', 'x'):>8} "
+            f"{fmt(row['gpu_speedup'], '.2f', 'x'):>8} "
             f"{fmt(row['numpy_overhead_percent'], '+.1f', '%'):>8} "
             f"{fmt(row['batch_speedup'], '.2f', 'x'):>8} "
             f"{fmt(row['batch_efficiency_percent'], '.2f', '%'):>11}"

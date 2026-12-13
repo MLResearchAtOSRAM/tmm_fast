@@ -43,7 +43,9 @@ def inc_vec_tmm_disp_lstack(
     N : torch.Tensor
         Complex refractive indices for all layers. The tensor must have shape 
         [n_stacks, n_layers] for dispersionless materials or [n_stacks, n_layers, n_lambda]
-        for dispersive materials. If only 
+        for dispersive materials. Pass a single index row to share the same materials
+        across all thickness stacks. With common incidence angles, the optical
+        properties of each interface are computed once.
     D : torch.Tensor
         Layer thicknesses in [m] for all incoherent and coherent layers. Must have shape 
         [n_stacks, n_layers]
@@ -55,7 +57,7 @@ def inc_vec_tmm_disp_lstack(
         stacks
     theta : torch.tensor    
         Angles of incidence in [rad] of the incoming light in the first layer. Must have shape 
-        [n_theta]
+        [n_theta] or [n_stacks, n_theta, n_lambda] for per-stack incidence angles.
     lambda_vacuum : torch.tensor
         Vacuum wavelengths of the light in [m]. Must have shape
         [n_wl]
@@ -202,17 +204,20 @@ def inc_vec_tmm_disp_lstack(
             powers[position] = values
     del fields
 
-    result = _incoherent_transfer(powers, attenuation, return_intermediates)
+    result = _incoherent_transfer(powers, attenuation, D.shape[0], return_intermediates)
     if return_intermediates:
+        if snell_theta.shape[0] != D.shape[0]:
+            # Keep each stack's public diagnostic independently writable.
+            snell_theta = snell_theta.expand(D.shape[0], -1, -1, -1).clone()
         result.update(coh_tmm_f=coh_res_f, coh_tmm_b=coh_res_b, th_list=snell_theta)
     return _to_numpy(result) if return_numpy else result
 
 
-def _incoherent_transfer(powers, attenuation, return_intermediates):
+def _incoherent_transfer(powers, attenuation, num_stacks, return_intermediates):
     """Apply the transfer product to the exit column (1, 0), working right to left."""
     if return_intermediates:
         sample = powers[0][0]
-        matrices = sample.new_empty((sample.shape[0], len(powers), *sample.shape[1:], 2, 2))
+        matrices = sample.new_empty((num_stacks, len(powers), *sample.shape[1:], 2, 2))
     for i in reversed(range(len(powers))):
         tf, tb, rf, rb = powers[i]
         # The interface matrix factors into two operations. Solve the transmitted
@@ -239,6 +244,9 @@ def _incoherent_transfer(powers, attenuation, return_intermediates):
                 a, b, c, d = a / p, b / p, c * p, d * p
             matrices[:, i] = torch.stack((a, b, c, d), dim=-1).unflatten(-1, (2, 2))
 
+    # A single interface may still have the shared optical batch dimension.
+    if len(powers) == 1:
+        forward = forward.expand(num_stacks, -1, -1)
     denominator = forward + np.finfo(float).eps
     result = {'R': backward / denominator, 'T': denominator.reciprocal()}
     if return_intermediates:

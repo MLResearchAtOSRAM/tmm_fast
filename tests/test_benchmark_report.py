@@ -1,6 +1,7 @@
 """Exercise the solver benchmark reports and memory guard without requiring a GPU."""
 
 import csv
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,31 @@ def test_device_batches():
     assert [case.id for case in both[len(cpu):]] == [
         f'cuda-batch{b}' for b in (1, 4, 16, 64, 128, 256, 512, 1024, 2048, 4096)
     ]
+
+
+def test_index_modes_keep_thickness_sweep_fixed():
+    torch = performance.torch
+    inputs = []
+    for suffix in ('', '-shared', '-varying'):
+        scenario = performance.SCENARIO_BY_NAME['mixed-coherence' + suffix]
+        inputs.append(performance.stack(scenario, 4, 'torch', torch.device('cpu')))
+    (repeated, d, *grid), (shared, ds, *gs), (varying, dv, *gv) = inputs
+    assert shared.shape[0] == 1
+    torch.testing.assert_close(shared.expand_as(repeated), repeated)
+    assert varying.shape == repeated.shape
+    assert torch.unique(varying[:, 1, 0].real).numel() == len(d)
+    torch.testing.assert_close((d, grid), (ds, gs))
+    torch.testing.assert_close((d, grid), (dv, gv))
+
+
+def test_shared_speedup_uses_only_matching_repeated_case():
+    repeated = sample(64, 250)
+    shared = replace(sample(64, 1000), scenario=repeated.scenario + '-shared', index_mode='shared')
+    varying = replace(sample(64, 300), scenario=repeated.scenario + '-varying', index_mode='varying')
+    rows = list(summary_rows([shared, varying, repeated]))
+    assert [r['shared_speedup'] for r in rows] == [None, 4, None]
+    unmatched = [shared, varying, sample(1, 200), sample(64, 150, device='cpu')]
+    assert all(r['shared_speedup'] is None for r in summary_rows(unmatched))
 
 
 def test_native_tables_keep_saved_and_current_timings_in_the_same_batch():

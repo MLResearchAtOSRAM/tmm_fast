@@ -5,7 +5,7 @@ the inputs and outputs on the selected device. NumPy measurements include conver
 for CUDA, transfer to and from the GPU. Reports are written to ``tests/render_output``.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import matplotlib
@@ -41,6 +41,7 @@ class Scenario:
     wavelengths: int
     angles: int
     mask: tuple = ()
+    index_mode: str = 'repeated'
 
 
 SCENARIOS = (
@@ -53,7 +54,12 @@ SCENARIOS = (
              mask=((1, 2), (4, 5), (8, 9))),
 )
 
+# Preserve the original pytest IDs and inputs for saved baseline comparisons.
 SCENARIO_BY_NAME = {scenario.name: scenario for scenario in SCENARIOS}
+for mode in ('shared', 'varying'):
+    for base in SCENARIOS:
+        case = replace(base, name=f'{base.name}-{mode}', index_mode=mode)
+        SCENARIO_BY_NAME[case.name] = case
 
 
 @pytest.fixture(scope='module')
@@ -104,7 +110,12 @@ def stack(scenario, batch_size, backend, device):
     indices.extend(inner_indices[i % len(inner_indices)] for i in range(scenario.layers - 2))
     indices.append(1.52)
     indices = torch.tensor(indices, dtype=torch.complex128, device=build_device)
-    N = indices[None, :, None].repeat(batch_size, 1, scenario.wavelengths)
+    index_rows = 1 if scenario.index_mode == 'shared' else batch_size
+    N = indices[None, :, None].repeat(index_rows, 1, scenario.wavelengths)
+    if scenario.index_mode == 'varying' and batch_size > 1:
+        # Vary the real index of one interior layer as well as the thicknesses.
+        N[:, 1].real.add_(torch.linspace(.1, -.1, batch_size, dtype=torch.float64,
+                                         device=build_device)[:, None])
 
     inner_thickness = torch.linspace(
         80e-9, 180e-9, scenario.layers - 2, dtype=torch.float64, device=build_device
@@ -254,6 +265,7 @@ def test_batch_throughput(benchmark, measurements, scenario, backend, device, ba
     baseline, saved_median = saved_result(pytestconfig, benchmark.fullname)
     measurement = Measurement(
         scenario=scenario.name,
+        index_mode=scenario.index_mode,
         solver=scenario.solver,
         backend=backend,
         device=device.type,
@@ -272,7 +284,8 @@ def test_batch_throughput(benchmark, measurements, scenario, backend, device, ba
         saved_speedup=saved_median / median if saved_median else None,
     )
     benchmark.extra_info.update(
-        solver=scenario.solver, layers=scenario.layers, wavelengths=scenario.wavelengths,
+        solver=scenario.solver, index_mode=scenario.index_mode,
+        layers=scenario.layers, wavelengths=scenario.wavelengths,
         angles=scenario.angles, stacks_per_second=measurement.stacks_per_second,
         optical_points_per_second=measurement.optical_points_per_second,
         peak_cuda_bytes=peak_bytes,
@@ -301,14 +314,24 @@ def check_batch_efficiency(measurements, scenario, backend, device):
 
 
 def plot_reports(results):
+    for mode in ('repeated', 'shared', 'varying'):
+        selected = [m for m in results if SCENARIO_BY_NAME[m.scenario].index_mode == mode]
+        if not selected:
+            continue
+        suffix = '' if mode == 'repeated' else f'-{mode}'
+        scenarios = [SCENARIO_BY_NAME[s.name + suffix] for s in SCENARIOS]
+        plot_index_mode(selected, scenarios, suffix)
+
+
+def plot_index_mode(results, scenarios, suffix):
     plot_measurements(results, 'median_seconds', 'Median runtime [ms]',
-                      'performance_runtime.png', scale=1e3)
+                      f'performance_runtime{suffix}.png', scenarios, scale=1e3)
     plot_measurements(results, 'stacks_per_second', 'Throughput [stacks s⁻¹]',
-                      'performance_throughput.png')
+                      f'performance_throughput{suffix}.png', scenarios)
     plot_ratios(results, {device: (('numpy', device), ('torch', device)) for device in DEVICES},
-                'Runtime ratio, NumPy/Torch', 'performance_numpy_overhead.png')
+                'Runtime ratio, NumPy/Torch', f'performance_numpy_overhead{suffix}.png', scenarios)
     plot_ratios(results, {backend: ((backend, 'cpu'), (backend, 'cuda')) for backend in BACKENDS},
-                'Speedup, CPU/GPU runtime [×]', 'performance_gpu_speedup.png')
+                'Speedup, CPU/GPU runtime [×]', f'performance_gpu_speedup{suffix}.png', scenarios)
 
 
 def subplot_grid():
@@ -348,9 +371,9 @@ def scenario_title(scenario):
             f'{scenario.angles} θ points [{angle_range}]')
 
 
-def plot_measurements(results, field, ylabel, filename, scale=1):
+def plot_measurements(results, field, ylabel, filename, scenarios, scale=1):
     figure, axes = subplot_grid()
-    for axis, scenario in zip(axes, SCENARIOS):
+    for axis, scenario in zip(axes, scenarios):
         selected = [result for result in results if result.scenario == scenario.name]
         if not selected:
             axis.axis('off')
@@ -372,11 +395,11 @@ def plot_measurements(results, field, ylabel, filename, scale=1):
     finish_plot(figure, axes, ylabel, filename)
 
 
-def plot_ratios(results, pairs, ylabel, filename):
+def plot_ratios(results, pairs, ylabel, filename, scenarios):
     medians = {(m.scenario, m.backend, m.device, m.batch_size): m.median_seconds
                for m in results}
     figure, axes = subplot_grid()
-    for axis, scenario in zip(axes, SCENARIOS):
+    for axis, scenario in zip(axes, scenarios):
         for label, (numerator, denominator) in pairs.items():
             ratios = {}
             for batch in CUDA_BATCH_SIZES:

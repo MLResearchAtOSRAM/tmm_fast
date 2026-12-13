@@ -51,6 +51,25 @@ print(result["R"].shape)  # (1, 3, 201)
 `[stack, angle, wavelength]`; the example therefore evaluates one stack at three angles and
 201 wavelengths.
 
+### Thickness sweeps with shared refractive indices
+
+When only the thicknesses vary, reuse the single row of `N` from the example above.
+Both `coh_tmm` and `inc_tmm` accept shared indices of shape `[1, layers, wavelengths]`
+or `[1, layers]` for dispersionless materials.
+
+```python
+T = np.full((1024, 3), np.inf)
+T[:, 1] = np.linspace(80e-9, 180e-9, len(T))
+result = coh_tmm("s", N, T, angles, wavelengths)
+print(result["R"].shape)  # (1024, 3, 201)
+```
+
+With common angles, each call computes the Snell and Fresnel quantities once
+and broadcasts them across thickness rows. Per-stack angle grids still work.
+For Torch inputs, gradients from all stacks accumulate into the shared `N`.
+Pass one row of `N` per stack for independently varying materials or separate
+index gradients. The solvers use the batch shape to select the shared path.
+
 Latest version from [github.com](https://github.com/MLResearchAtOSRAM/tmm_fast):
 
 ```sh
@@ -108,6 +127,12 @@ two warmups and five timed solves. Torch inputs stay on the selected device. Num
 timings include conversion and, on CUDA, transfers in both directions. Each CUDA
 solve finishes before the timer stops.
 
+Each workload runs with three refractive-index inputs. The original cases repeat
+identical index rows for baseline compatibility. Cases ending in `-shared` supply
+one row for the same thickness sweep. Cases ending in `-varying` also vary the
+first interior layer's refractive index across stacks. Use `-k "shared and cuda"`
+to time just the shared cases or `-k "not varying"` to compare repeated and shared inputs.
+
 For batches above 64 the suite estimates memory from the largest completed batch
 for the same workload and input type, or budgets 16 complex128 layer grids for an
 isolated case. If the estimate exceeds 80% of free CUDA memory, the suite releases
@@ -124,6 +149,7 @@ give one table per batch size, using median time per call.
 | Stacks/s | Batch size divided by median seconds |
 | Points/s | Stacks/s × wavelengths × angles |
 | Saved | Saved median divided by current median for the same pytest case |
+| Shared | Repeated median divided by shared median for the same workload, batch, input type and device |
 | GPU | CPU median divided by CUDA median with the same input type |
 | NumPy | Percentage change in median time relative to Torch on the same device |
 | Gain | Stacks/s divided by stacks/s at batch 1 for the same workload, device and input type |
@@ -137,7 +163,8 @@ and requires the best batched rate to reach two thirds of the single-stack rate.
 
 The same directory contains `performance_results.csv` with these metrics and peak
 CUDA allocations in bytes, `performance_samples.csv` with individual timings, and
-plots of runtime, throughput, NumPy overhead and GPU speedup.
+plots of runtime, throughput, NumPy overhead and GPU speedup. The plot filenames
+use the same `-shared` and `-varying` suffixes as the benchmark cases.
 
 ## Unified functionality of tmm_fast: Sponge PyTorch functionality for free
 Parallelized computation of reflection and transmission for coherent light spectra that traverse
