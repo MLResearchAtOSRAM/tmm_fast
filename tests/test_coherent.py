@@ -31,33 +31,33 @@ def test_complex_abs_squared_handles_edge_values_and_gradients(dtype):
 
 
 def reference(pol, N, T, theta, wl):
-    """R and T from the scalar tmm package, for every stack, angle and wavelength."""
-    R = torch.zeros((N.shape[0], theta.shape[0], wl.shape[0]), dtype=torch.double)
-    transmission = torch.zeros_like(R)
+    """Check phase as well as power against the scalar tmm package."""
+    shape = (N.shape[0], theta.shape[0], wl.shape[0])
+    expected = {key: np.empty(shape, dtype=complex if key.islower() else float)
+                for key in ('r', 't', 'R', 'T')}
     for stack in range(N.shape[0]):
         for i, t in enumerate(theta.tolist()):
             for j, w in enumerate(wl.tolist()):
                 result = coh_tmm(pol, N[stack][:, j].tolist(), T[stack].tolist(), t, w)
-                R[stack, i, j] = result['R']
-                transmission[stack, i, j] = result['T']
-    return R, transmission
+                for key, values in expected.items():
+                    values[stack, i, j] = result[key]
+    return {key: torch.from_numpy(values) for key, values in expected.items()}
 
 
 def check_against_reference(pol, N, T, theta, wl, rtol=1e-10, atol=1e-12):
     """
     Compares coh_tmm against the scalar reference, on the GPU too where there is one.
 
-    The tolerances are tight on purpose. Agreement across every configuration in this module is
-    6.8e-14 absolute and 5.9e-13 relative, so anything looser stops being a regression test: the
-    single precision M_r0 that used to cost seven digits still passed at 1e-6.
+    Keep the tolerances tight. A single precision interface that cost seven digits
+    still passed at 1e-6.
     """
-    R_reference, T_reference = reference(pol, N, T, theta, wl)
+    expected = reference(pol, N, T, theta, wl)
     devices = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
     for device in devices:
         fast = coh_tmm_fast(pol, N, T, theta, wl, device=device)
-        assert fast['R'].shape == R_reference.shape, (device, fast['R'].shape)
-        torch.testing.assert_close(R_reference, fast['R'].cpu(), rtol=rtol, atol=atol)
-        torch.testing.assert_close(T_reference, fast['T'].cpu(), rtol=rtol, atol=atol)
+        for key, values in expected.items():
+            torch.testing.assert_close(fast[key].cpu(), values, rtol=rtol, atol=atol,
+                                       msg=lambda message: f'{key} on {device}: {message}')
 
 
 def random_stacks(num_layers, num_stacks, absorbing=False):

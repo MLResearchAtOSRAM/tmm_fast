@@ -169,6 +169,8 @@ def coh_vec_tmm_disp_mstack(pol:str,
     # drops those entries, the backward pass of the einsum computes 0 * inf = nan for the
     # refractive indices of the edge layers.
     delta = torch.einsum('skij,sj->skij', kz_list[:, :, :, 1:-1], T[:, 1:-1])
+    # Release both full grids before allocating the transfer coefficients.
+    del theta, kz_list
 
     # check for opacity. If too much of the optical power is absorbed in a layer
     # it can lead to numerical instability.
@@ -193,41 +195,14 @@ def coh_vec_tmm_disp_mstack(pol:str,
         None, cos_SnellThetas[:, :, :-1, :],
         cos_SnellThetas[:, :, 1:, :]
     )
-    
-    # A ist the propagation term for matrix optic and holds the appropriate accumulated phase for the thickness
-    # of each layer
-    A = torch.exp(1j * delta).permute(0, 2, 1, 3)
-    F = r_list[:, :, :, 1:]
 
-    inverse_t0 = 1 / t_list[..., 0]
-    reflected_t0 = r_list[..., 0] * inverse_t0
-
-    if num_layers > 2:
-        m00, m01, m10, m11 = _coherent_layer_components(
-            A[..., 0], F[..., 0], t_list[..., 1]
-        )
-        for i in range(1, num_layers - 2):
-            l00, l01, l10, l11 = _coherent_layer_components(
-                A[..., i], F[..., i], t_list[..., i + 1]
-            )
-            m00, m01, m10, m11 = (
-                m00 * l00 + m01 * l10,
-                m00 * l01 + m01 * l11,
-                m10 * l00 + m11 * l10,
-                m10 * l01 + m11 * l11,
-            )
-
-        transfer00, transfer10 = (
-            inverse_t0 * m00 + reflected_t0 * m10,
-            reflected_t0 * m00 + inverse_t0 * m10,
-        )
-    else:
-        transfer00 = inverse_t0
-        transfer10 = reflected_t0
+    propagation = torch.exp(1j * delta).permute(0, 2, 1, 3)
+    transfer00, transfer10 = _coherent_transfer_column(propagation, r_list, t_list)
 
     # Net complex transmission and reflection amplitudes
-    r = transfer10 / (transfer00 + np.finfo(float).eps)
-    t = 1 / (transfer00 + np.finfo(float).eps)
+    denominator = transfer00 + EPSILON
+    r = transfer10 / denominator
+    t = denominator.reciprocal()
 
     # Net transmitted and reflected power, as a proportion of the incoming light
     # power.
@@ -256,22 +231,29 @@ def coh_vec_tmm_disp_mstack(pol:str,
         return {'r': r, 't': t, 'R': R, 'T': T}
 
 
-def _coherent_layer_components(propagation, reflection, transmission):
-    """Return one coherent layer's four transfer-matrix entries without stacking them.
+def _coherent_transfer_column(propagation, reflection, transmission):
+    """Apply the transfer product to (1, 0) from the exit medium back to the entrance.
 
-    Keeping the entries as separate ``[stack, angle, wavelength]`` tensors avoids allocating
-    a trailing 2x2 dimension for every layer. The caller can then apply the fixed 2x2 product
-    explicitly, which is cheaper than constructing a matrix only to pass it to ``matmul``.
+    Only the first column determines r and t. Start with the last interface's first
+    column, then cross each finite layer and the interface immediately to its left.
+    With no finite layers, the last interface is also the first.
     """
-    inverse_propagation = 1 / (propagation + np.finfo(float).eps)
-    inverse_transmission = 1 / transmission
-    reflected_transmission = reflection * inverse_transmission
-    return (
-        inverse_propagation * inverse_transmission,
-        inverse_propagation * reflected_transmission,
-        propagation * reflected_transmission,
-        propagation * inverse_transmission,
-    )
+    inverse_t = transmission.reciprocal()
+    diagonal = inverse_t.unbind(-1)
+    off_diagonal = (reflection * inverse_t).unbind(-1)
+    inverse_phase = (propagation + EPSILON).reciprocal().unbind(-1)
+    phase = propagation.unbind(-1)
+
+    forward, backward = diagonal[-1], off_diagonal[-1]
+    for i in reversed(range(len(phase))):
+        forward = inverse_phase[i] * forward
+        backward = phase[i] * backward
+        forward, backward = (
+            diagonal[i] * forward + off_diagonal[i] * backward,
+            off_diagonal[i] * forward + diagonal[i] * backward,
+        )
+    return forward, backward
+
 
 def _snell_sines(n, th):
     """Apply Snell's law and return ``sin(theta)`` in every layer.

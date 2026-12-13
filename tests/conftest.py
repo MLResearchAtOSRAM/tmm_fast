@@ -1,6 +1,22 @@
 import os
+import sys
+from pathlib import Path
 
 import pytest
+
+
+@pytest.fixture(scope='session', autouse=True)
+def cuda_runtime_path():
+    """Allow Windows test runners to use Conda's CUDA libraries without activation."""
+    # NVRTC loads its builtins via PATH when PyTorch compiles complex operations.
+    # os.add_dll_directory alone doesn't affect that lookup.
+    with pytest.MonkeyPatch.context() as env:
+        if sys.platform == 'win32':
+            dll_dir = Path(sys.prefix) / 'Library' / 'bin'
+            if (dll_dir not in map(Path, os.get_exec_path())
+                    and any(dll_dir.glob('nvrtc-builtins*.dll'))):
+                env.setenv('PATH', str(dll_dir), prepend=os.pathsep)
+        yield
 
 
 def pytest_addoption(parser):
