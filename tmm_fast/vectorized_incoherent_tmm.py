@@ -137,184 +137,147 @@ def inc_vec_tmm_disp_lstack(
         converter2torch(lambda_vacuum, device, dtype=torch.float64)
     )
 
-
-    n_lambda = len(lambda_vacuum)
-    n_theta = len(theta)
     n_layers = D.shape[1]
-    n_stack = D.shape[0]
     if N.ndim == 2:
-        N = N.unsqueeze(-1).repeat(1, 1, n_lambda)
+        N = N.unsqueeze(-1).expand(-1, -1, len(lambda_vacuum))
     check_inputs(N, D, lambda_vacuum, theta)
     imask = get_imask(mask, n_layers)
 
-    coh_res_f = []
-    coh_res_b = []
-    
-    L_coh_loc = np.argwhere(np.diff(imask) != 1).flatten()
-
-    n_L_ = len(imask) -1
-    # matrix of Reflectivity and Transmissivity of the layer interfaces
-    # no requires_grad_ here: that would make L_ a leaf, and filling a leaf by assignment is
-    # what autograd forbids. Assigning tracked values into an ordinary tensor is enough for
-    # gradients to flow back to N and D.
-    L_ = torch.empty(
-        (n_stack, n_L_, n_theta, n_lambda, 2, 2),
-        dtype=torch.float64,
-        device=N.device,
-    )
-
-    complex_N = N.type(torch.complex128)
-    complex_theta = theta.type(torch.complex128)
-    # th_list is an optional diagnostic. A compact R/T result can stay on the cosine-only
-    # path, while the full result constructs angles once and shares the accompanying cosines
-    # with every coherent substack.
     if return_intermediates:
-        snell_theta, cos_snell_theta = SnellLaw_vectorized(
-            complex_N, complex_theta, return_cosines=True
-        )
+        snell_theta, cosines = SnellLaw_vectorized(N, theta, return_cosines=True)
     else:
-        snell_theta = None
-        cos_snell_theta = SnellLaw_cosines_vectorized(complex_N, complex_theta)
+        cosines = SnellLaw_cosines_vectorized(N, theta)
 
-    # first, the coherent substacks are evaluated with the adjacent incoherent stacks as input 
-    # and output layer. Therefore, Im(N) of the incoherent layers are set to zero for the 
-    # coherent evaluation. The absorption for the incoherent layers are calculated later
-    for i, m in zip(L_coh_loc, mask):  # eg m = [4,5,6]
-        m_ = np.arange(m[0]-1, m[-1]+2, 1, dtype=int)
-        N_ = N[:, m_]
-        d = D[:, m_]
-        d[:, 0] = d[:, -1] = np.inf
+    # Each gap between incoherent media contributes one set of power coefficients,
+    # either from a coherent substack or from a single Fresnel interface.
+    gaps = np.diff(imask)
+    powers = [None] * len(gaps)
+    coh_res_f, coh_res_b = [], []
+    for position, layers in zip(np.flatnonzero(gaps > 1), mask):
+        span = slice(layers[0] - 1, layers[-1] + 2)
+        indices = N[:, span]
+        thickness = D[:, span].clone()
+        thickness[:, 0] = thickness[:, -1] = np.inf
+        sub_cosines = cosines[:, :, span]
         forward = coh_tmm(
-            pol, N_, d, theta, lambda_vacuum, device,
-            _validate=False,
-            _snell_cosines=cos_snell_theta[:, :, m_, :],
+            pol, indices, thickness, theta, lambda_vacuum, device,
+            _validate=False, _snell_cosines=sub_cosines,
         )
-        # the substack must be evaluated in both directions since we can have an incoming wave from the output side
-        # (a reflection from an incoherent layer) and Reflectivit/Transmissivity can be different depending on the direction
         backward = coh_tmm(
-            pol,
-            N_.flip([1]),
-            d.flip([1]),
-            theta,
-            lambda_vacuum,
-            device,
-            _validate=False,
-            _snell_cosines=cos_snell_theta[:, :, m_, :].flip([2]),
+            pol, indices.flip(1), thickness.flip(1), theta, lambda_vacuum, device,
+            _validate=False, _snell_cosines=sub_cosines.flip(2),
         )
-        T_f = forward["T"]  # [n_stack, n_lambda, n_theta]
-        T_b = backward["T"]
-        R_f = forward["R"]
-        R_b = backward["R"]
-
+        powers[position] = forward['T'], backward['T'], forward['R'], backward['R']
         if return_intermediates:
             coh_res_f.append(forward)
             coh_res_b.append(backward)
-        # sanity_checker(T_f)
-        # sanity_checker(T_b)
-        # sanity_checker(R_f)
-        # sanity_checker(R_b)
+        del forward, backward, sub_cosines
 
-        L_[:, i, :, :, 0, 0] = 1.0 / T_f
-        L_[:, i, :, :, 0, 1] = -R_b / T_f
-        L_[:, i, :, :, 1, 0] = R_f / T_f
-        L_[:, i, :, :, 1, 1] = ( T_b * T_f - R_b * R_f ) / T_f
+    # Share n cos(theta) between neighboring s interfaces and attenuation.
+    # Keep only the incoherent media after the coherent substacks are evaluated.
+    if mask:
+        N = N[:, imask]
+        D = D[:, imask]
+        cosines = cosines[:, :, imask]
+    n_cos = N[:, None] * cosines
+    attenuation = ()
+    if len(powers) > 1:
+        scale = -4 * np.pi * D[:, None, 1:-1, None] / lambda_vacuum
+        attenuation = torch.exp(n_cos[:, :, 1:-1].imag * scale).clamp_min(1e-30).unbind(2)
 
-    differences = np.diff(imask)
-    interface_positions = np.flatnonzero(differences == 1)
-    if interface_positions.size:
-        interface_layers = imask[:-1][interface_positions]
-        n_i = N[:, interface_layers]
-        n_f = N[:, interface_layers + 1]
-        cos_th_i = cos_snell_theta[:, :, interface_layers].permute(0, 2, 1, 3)
-        cos_th_f = cos_snell_theta[:, :, interface_layers + 1].permute(0, 2, 1, 3)
-        T_f, T_b, R_f, R_b = interface_powers(pol, n_i, n_f, cos_th_i, cos_th_f)
+    fields = (n_cos if pol == 's' else cosines).transpose(1, 2)
+    del n_cos, cosines
+    positions = np.flatnonzero(gaps == 1)
+    if positions.size:
+        # Basic slices avoid copying the two overlapping grids for adjacent media.
+        left, right = (positions, positions + 1) if mask else (slice(None, -1), slice(1, None))
+        if pol == 's':
+            coefficients = _s_interface_powers(fields[:, left], fields[:, right])
+        else:
+            coefficients = interface_powers(
+                pol, N[:, left], N[:, right], fields[:, left], fields[:, right]
+            )
+        per_interface = zip(*(c.unbind(1) for c in coefficients))
+        for position, values in zip(positions, per_interface):
+            powers[position] = values
+    del fields
 
-        inverse_T_f = 1 / T_f
-        interface_matrices = torch.stack(
-            (
-                torch.stack((inverse_T_f, -R_b * inverse_T_f), dim=-1),
-                torch.stack(
-                    (R_f * inverse_T_f, (T_b * T_f - R_b * R_f) * inverse_T_f),
-                    dim=-1,
-                ),
-            ),
-            dim=-2,
-        )
-        L_[:, interface_positions] = interface_matrices
-
-    P_ = None
-    propagation_layers = imask[1:-1]
-    if propagation_layers.size:
-        n_costheta = (
-            N[:, propagation_layers][:, None] * cos_snell_theta[:, :, propagation_layers]
-        ).imag
-        P = torch.exp(
-            -4
-            * np.pi
-            * n_costheta
-            * (1 / lambda_vacuum)[None, None, None]
-            * D[:, propagation_layers].real[:, None, :, None]
-        ).clamp_min(1e-30)
-        P = P.permute(0, 2, 1, 3)
-        zeros = torch.zeros_like(P)
-        propagation_matrices = torch.stack(
-            (
-                torch.stack((1 / P, zeros), dim=-1),
-                torch.stack((zeros, P), dim=-1),
-            ),
-            dim=-2,
-        )
-        L_[:, 1:] = torch.matmul(propagation_matrices, L_[:, 1:].clone())
-        P_ = propagation_matrices[:, -1]
-
-    # multiply all interfaces together
-    L_tilde = L_[:, 0]
-    for i in range(1, n_L_):
-        L_tilde = torch.matmul(L_tilde, L_[:, i])
-
-    R = L_tilde[..., 1, 0] / (L_tilde[..., 0, 0] + np.finfo(float).eps)
-
-    T = 1 / (L_tilde[..., 0, 0] + np.finfo(float).eps)
-
-    result = {"R": R, "T": T}
+    result = _incoherent_transfer(powers, attenuation, return_intermediates)
     if return_intermediates:
-        result.update({
-            "L": L_,
-            'coh_tmm_f': coh_res_f,
-            'coh_tmm_b': coh_res_b,
-            'P': P_,
-            'th_list': snell_theta,
-        })
+        result.update(coh_tmm_f=coh_res_f, coh_tmm_b=coh_res_b, th_list=snell_theta)
     return _to_numpy(result) if return_numpy else result
+
+
+def _incoherent_transfer(powers, attenuation, return_intermediates):
+    """Apply the transfer product to the exit column (1, 0), working right to left."""
+    if return_intermediates:
+        sample = powers[0][0]
+        matrices = sample.new_empty((sample.shape[0], len(powers), *sample.shape[1:], 2, 2))
+    for i in reversed(range(len(powers))):
+        tf, tb, rf, rb = powers[i]
+        # The interface matrix factors into two operations. Solve the transmitted
+        # power for the incident power, then add the reflected and returning powers.
+        if i == len(powers) - 1:
+            forward = tf.reciprocal()
+            backward = rf * forward
+        else:
+            forward = torch.addcmul(forward, rb, backward, value=-1) / tf
+            backward = torch.addcmul(tb * backward, rf, forward)
+
+        # Propagation is diagonal, so it only scales the two rows.
+        if i:
+            p = attenuation[i - 1]
+            forward = forward / p
+            backward = backward * p
+
+        if return_intermediates:
+            a = tf.reciprocal()
+            b = -rb * a
+            c = rf * a
+            d = (tb * tf - rb * rf) * a
+            if i:
+                a, b, c, d = a / p, b / p, c * p, d * p
+            matrices[:, i] = torch.stack((a, b, c, d), dim=-1).unflatten(-1, (2, 2))
+
+    denominator = forward + np.finfo(float).eps
+    result = {'R': backward / denominator, 'T': denominator.reciprocal()}
+    if return_intermediates:
+        result['L'] = matrices
+        # The public P field describes only the final finite incoherent layer.
+        result['P'] = None
+        if attenuation:
+            p = attenuation[-1]
+            result['P'] = torch.diag_embed(torch.stack((p.reciprocal(), p), dim=-1))
+    return result
+
+
+def _s_interface_powers(incoming, outgoing):
+    denominator = incoming + outgoing
+    tf = _complex_abs_squared(2 * incoming / denominator) * outgoing.real / incoming.real
+    tb = _complex_abs_squared(2 * outgoing / denominator) * incoming.real / outgoing.real
+    r = _complex_abs_squared((incoming - outgoing) / denominator)
+    return tf, tb, r, r
 
 
 def interface_powers(pol, n_i, n_f, cos_th_i, cos_th_f):
     n_i = n_i[:, :, None]
     n_f = n_f[:, :, None]
     if pol == 's':
-        incoming = n_i * cos_th_i
-        outgoing = n_f * cos_th_f
-        denominator = incoming + outgoing
-        tf = 2 * incoming / denominator
-        tb = 2 * outgoing / denominator
-        rf = (incoming - outgoing) / denominator
-        forward_flux = incoming.real
-        backward_flux = outgoing.real
+        return _s_interface_powers(n_i * cos_th_i, n_f * cos_th_f)
     elif pol == 'p':
         incoming = n_i * cos_th_f
         outgoing = n_f * cos_th_i
         denominator = incoming + outgoing
-        tf = 2 * n_i * cos_th_i / denominator
-        tb = 2 * n_f * cos_th_f / denominator
-        rf = (outgoing - incoming) / denominator
+        tf_squared = _complex_abs_squared(2 * n_i * cos_th_i / denominator)
+        tb_squared = _complex_abs_squared(2 * n_f * cos_th_f / denominator)
+        R_f = _complex_abs_squared((outgoing - incoming) / denominator)
         forward_flux = (n_i * torch.conj(cos_th_i)).real
         backward_flux = (n_f * torch.conj(cos_th_f)).real
     else:
         raise ValueError("Polarization must be 's' or 'p'")
 
-    T_f = _complex_abs_squared(tf) * backward_flux / forward_flux
-    T_b = _complex_abs_squared(tb) * forward_flux / backward_flux
-    R_f = _complex_abs_squared(rf)
+    T_f = tf_squared * backward_flux / forward_flux
+    T_b = tb_squared * forward_flux / backward_flux
     return T_f, T_b, R_f, R_f
 
 

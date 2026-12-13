@@ -310,11 +310,14 @@ def _snell_quantities(n, th, validate, return_angles):
             cosine_squared.imag,
         ),
     )
+    # Release the full layer grids before cloning angles/cosines for the boundary checks.
+    del zero, negative_cut
     cosines = torch.sqrt(cosine_squared)
+    angles = torch.asin(sines) if return_angles else None
+    del sines, cosine_squared
     if not return_angles:
         return None, select_forward_cosines(n, cosines, validate=validate)
 
-    angles = torch.asin(sines)
     return select_forward_angles(n, angles, cosines, validate=validate)
 
 
