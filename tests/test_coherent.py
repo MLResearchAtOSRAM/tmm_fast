@@ -11,6 +11,7 @@ import tmm_fast.vectorized_incoherent_tmm as incoherent_module
 import tmm_fast.vectorized_tmm_dispersive_multistack as coherent_module
 
 POLARIZATIONS = ['s', 'p']
+DEVICES = ['cpu'] + (['cuda'] if torch.cuda.is_available() else [])
 
 
 @pytest.mark.parametrize('dtype', [torch.complex64, torch.complex128])
@@ -405,6 +406,51 @@ def test_direct_snell_cosines_match_angle_construction(indices):
     direct = coherent_module.SnellLaw_cosines_vectorized(n, theta)
 
     torch.testing.assert_close(direct, torch.cos(angles), rtol=1e-14, atol=1e-14)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_snell_cosines_preserve_both_sides_of_the_branch_cut(device):
+    # At |sin(theta)| > 1, the sign of a zero imaginary part chooses the root.
+    real = torch.tensor([1.25, 1.25, -1.25, -1.25], dtype=torch.float64, device=device)
+    imag = torch.tensor([0., -0., 0., -0.], dtype=torch.float64, device=device)
+    sines = torch.complex(real, imag)
+    with torch.inference_mode():
+        cosines = torch.sqrt(coherent_module._snell_cosine_squared(sines))
+    expected = torch.tensor([-.75j, .75j, .75j, -.75j], dtype=sines.dtype, device=device)
+    torch.testing.assert_close(cosines, expected, rtol=0, atol=1e-14)
+
+    # The imaginary zero is constant on the cut. The real component still
+    # differentiates through 1 - sines**2.
+    sines.requires_grad_()
+    tracked = torch.sqrt(coherent_module._snell_cosine_squared(sines))
+    torch.testing.assert_close(tracked, expected, rtol=0, atol=1e-14)
+    grad, = torch.autograd.grad((tracked.real + tracked.imag).sum(), sines)
+    torch.testing.assert_close(grad.real, real / expected.imag)
+    torch.testing.assert_close(grad.imag, torch.zeros_like(imag))
+
+
+def test_snell_forward_derivative_only_freezes_the_branch_cut():
+    sines = torch.tensor([.5, 1.25, 1.25 + 1e-14j], dtype=torch.complex128)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(sines, torch.full_like(sines, 1j))
+        square = coherent_module._snell_cosine_squared(dual)
+        _, tangent = torch.autograd.forward_ad.unpack_dual(square)
+    expected = -2j * sines
+    expected[1] = 0  # Only the lossless evanescent wave lies exactly on the cut.
+    torch.testing.assert_close(tangent, expected, rtol=1e-14, atol=1e-15)
+
+
+@pytest.mark.parametrize('device', DEVICES)
+def test_snell_cosines_near_critical_angle(device):
+    n = torch.tensor([1.5, 1., -1., 1. + 1e-14j, 1.5], dtype=torch.complex128, device=device)
+    n = n[None, :, None]
+    critical = np.arcsin(1 / 1.5)
+    theta = torch.tensor([critical - 1e-7, critical + 1e-7], dtype=n.dtype, device=device)
+    theta = torch.cat((-theta, theta))
+    angles, cosines = coherent_module.SnellLaw_vectorized(n, theta, return_cosines=True)
+    direct = coherent_module.SnellLaw_cosines_vectorized(n, theta)
+    torch.testing.assert_close(direct, torch.cos(angles), rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(cosines, direct)
 
 
 def test_snell_angles_are_constructed_only_for_requested_intermediates(monkeypatch):

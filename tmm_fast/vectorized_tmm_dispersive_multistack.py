@@ -293,6 +293,21 @@ def _snell_sines(n, th):
     )
 
 
+def _snell_cosine_squared(sines):
+    """Compute 1 - sin² with the signed zero needed by the complex square root."""
+    square = sines * sines
+    real = 1 - square.real
+    # Complex subtraction can lose the sign through +0 - (+0). Negation
+    # preserves it, selecting the same evanescent branch as cos(asin(sines)).
+    imag = -square.imag
+    del square
+    if imag.requires_grad or torch.autograd.forward_ad.unpack_dual(imag).tangent is not None:
+        # Preserve the solver's constant signed zero on the branch cut for
+        # both reverse and forward differentiation. Inference needs no mask.
+        imag = torch.where((real < 0) & (imag == 0), imag.detach(), imag)
+    return torch.complex(real, imag)
+
+
 def _snell_quantities(n, th, validate, return_angles):
     """Build the Snell quantities needed by either the solver or its diagnostic output.
 
@@ -313,26 +328,9 @@ def _snell_quantities(n, th, validate, return_angles):
     n = n if n.dtype == torch.complex128 else n.type(torch.complex128)
 
     sines = _snell_sines(n, th)
-    cosine_squared = 1 - sines * sines
-    # Beyond a critical angle, cosine_squared is a negative real number. Its complex square
-    # root can be +ij or -ij, and PyTorch selects between them from the sign of the zero
-    # imaginary component. Reconstruct the same signed zero as cos(asin(sines)) so that the
-    # direct path preserves the established evanescent-wave branch, including negative indices.
-    zero = torch.zeros_like(cosine_squared.imag)
-    negative_cut = torch.signbit(sines.real) == torch.signbit(sines.imag)
-    cosine_squared = torch.complex(
-        cosine_squared.real,
-        torch.where(
-            (cosine_squared.imag == 0) & (cosine_squared.real < 0),
-            torch.where(negative_cut, -zero, zero),
-            cosine_squared.imag,
-        ),
-    )
-    # Release the full layer grids before cloning angles/cosines for the boundary checks.
-    del zero, negative_cut
-    cosines = torch.sqrt(cosine_squared)
+    cosines = torch.sqrt(_snell_cosine_squared(sines))
     angles = torch.asin(sines) if return_angles else None
-    del sines, cosine_squared
+    del sines
     if not return_angles:
         return None, select_forward_cosines(n, cosines, validate=validate)
 
