@@ -126,6 +126,40 @@ def test_refractive_index_gradcheck_incoherent():
                                     (tracked,), eps=1e-6, atol=1e-6, rtol=1e-4)
 
 
+@pytest.mark.parametrize('pol', POLARIZATIONS)
+@pytest.mark.parametrize('mask', [[], [[2], [4, 5]], [[1, 2, 3, 4, 5]]])
+def test_incoherent_powers_and_gradients_match_full_matrix_product(pol, mask):
+    """Compare the right-to-left recurrence with the explicit left-to-right product."""
+    theta, wl = spectrum()
+    indices = torch.tensor([[1.45, 2.2, 1.7, 2.4, 1.3]], dtype=torch.complex128)
+    indices = (indices + .002j).unsqueeze(-1).repeat(1, 1, len(wl)).requires_grad_()
+    thickness = torch.tensor([[2300., 120., 1500., 90., 130.]], dtype=torch.float64,
+                             requires_grad=True)
+    N = full_index(indices, len(wl))
+    D = torch.cat([EDGE_THICKNESS, thickness * 1e-9, EDGE_THICKNESS], dim=1)
+    full = inc_tmm(pol, N, D, mask, theta, wl)
+    compact = inc_tmm(pol, N, D, mask, theta, wl, return_intermediates=False)
+
+    matrices = full['L'].unbind(1)
+    assert len(matrices) == 6 - sum(map(len, mask))
+    assert len(full['coh_tmm_f']) == len(full['coh_tmm_b']) == len(mask)
+    assert (full['P'] is None) == (len(matrices) == 1)
+    product = matrices[0]
+    for matrix in matrices[1:]:
+        product = product @ matrix
+    denominator = product[..., 0, 0] + np.finfo(float).eps
+    expected_r = product[..., 1, 0] / denominator
+    expected_t = denominator.reciprocal()
+    for result in (full, compact):
+        torch.testing.assert_close(result['R'], expected_r, rtol=1e-11, atol=1e-13)
+        torch.testing.assert_close(result['T'], expected_t, rtol=1e-11, atol=1e-13)
+
+    variables = (indices, thickness)
+    expected = torch.autograd.grad((expected_r + .7 * expected_t).sum(), variables, retain_graph=True)
+    actual = torch.autograd.grad((compact['R'] + .7 * compact['T']).sum(), variables)
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-12)
+
+
 @pytest.mark.parametrize('name', SOLVERS)
 def test_inputs_are_left_alone(name):
     # converter2torch hands back the caller's own tensor when it is already complex128 on the

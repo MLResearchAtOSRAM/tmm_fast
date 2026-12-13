@@ -13,7 +13,11 @@ def coh_vec_tmm_disp_mstack(pol:str,
                             Theta:Union[np.ndarray, torch.Tensor, list, tuple, float],
                             lambda_vacuum:Union[np.ndarray, torch.Tensor, list, tuple, float],
                             device:Optional[Union[str, torch.device]]=None,
-                            timer:bool=False) -> dict:
+                            timer:bool=False,
+                            *,
+                            _validate:bool=True,
+                            _snell_thetas:Optional[torch.Tensor]=None,
+                            _snell_cosines:Optional[torch.Tensor]=None) -> dict:
     """
     Parallelized computation of reflection and transmission for coherent light spectra that traverse
     a bunch of multilayer thin-films with dispersive materials.
@@ -34,6 +38,9 @@ def coh_vec_tmm_disp_mstack(pol:str,
         S is the number of multi-layer thin films, L is the number of layers for each thin film, W is the number of
         wavelength considered. Note that the first and last layer must feature real valued refractive indicies, i.e.
         imag(N[:, 0, :]) = 0 and imag(N[:, -1, :]) = 0.
+        For a thickness sweep, pass [1 x L x W] or [1 x L] to share one set of indices
+        across all S thickness rows. With common incidence angles, Snell and Fresnel
+        quantities are then computed just once per call.
         
     T : Tensor or array
         Layer thicknesses in metres for the individual thin-film stacks.
@@ -106,8 +113,10 @@ def coh_vec_tmm_disp_mstack(pol:str,
     return_numpy = not any(torch.is_tensor(value) for value in (N, T, Theta, lambda_vacuum))
     device = resolve_device(N, device)
     N = converter2torch(N, device)
-    T = converter2torch(T, device)
-    lambda_vacuum = torch.atleast_1d(converter2torch(lambda_vacuum, device))
+    T = converter2torch(T, device, dtype=torch.float64)
+    lambda_vacuum = torch.atleast_1d(
+        converter2torch(lambda_vacuum, device, dtype=torch.float64)
+    )
     Theta = torch.atleast_1d(converter2torch(Theta, device))
     # T tells a single stack, of shape [L], apart from a batch of them, of shape [S x L].
     # N follows suit and may additionally come without the wavelength axis if the materials
@@ -121,112 +130,196 @@ def coh_vec_tmm_disp_mstack(pol:str,
     if timer:
         push_time = time.time() - starttime
     num_layers = T.shape[1]
-    num_stacks = T.shape[0]
     num_angles = Theta.shape[0] if Theta.ndim == 1 else Theta.shape[1]
     num_wavelengths = lambda_vacuum.shape[0]
-    # a dispersionless N holds no wavelength axis yet, repeat it across the spectrum. This has
-    # to happen before check_inputs, which expects the full [S x L x W].
+    # Keep a shared index batch small until the phase calculation introduces thicknesses.
     if N.ndim == 2:
-        N = N.unsqueeze(-1).repeat(1, 1, num_wavelengths)
-    check_inputs(N, T, lambda_vacuum, Theta)
+        N = N.unsqueeze(-1).expand(-1, -1, num_wavelengths)
+    if _validate:
+        check_inputs(N, T, lambda_vacuum, Theta)
 
-    # SnellThetas is a tensor, for each stack and layer, the angle that the light travels
-    # through the layer. Computed with Snell's law. Note that the "angles" may be complex!
-    SnellThetas = SnellLaw_vectorized(N, Theta)
-
-
-    theta = 2 * np.pi * torch.einsum('skij,sij->skij', torch.cos(SnellThetas), N)  # [theta,d, lambda]
-    kz_list = torch.einsum('sijk,k->skij', theta, 1 / lambda_vacuum)  # [lambda, theta, d]
-
-    # kz is the z-component of (complex) angular wavevector for the forward-moving
-    # wave. Positive imaginary part means decaying.
-
-    # delta is the total phase accrued by traveling through a given layer.
-    # Only the inner layers accumulate phase. Forming it for the semi-infinite edges as well
-    # would multiply a finite wavevector by an infinite thickness, and while the forward pass
-    # drops those entries, the backward pass of the einsum computes 0 * inf = nan for the
-    # refractive indices of the edge layers.
-    delta = torch.einsum('skij,sj->skij', kz_list[:, :, :, 1:-1], T[:, 1:-1])
-
-    # check for opacity. If too much of the optical power is absorbed in a layer
-    # it can lead to numerical instability.
-    if torch.any(delta.imag > 35.):
-        delta = torch.complex(delta.real, delta.imag.clamp(max=35.))
-        warn('Opacity warning. The imaginary part of the phase thickness is clamped to 35 for numerical stability.\n'+
-             'You might encounter problems with gradient computation...')
-
-
-    # t_list and r_list hold the transmission and reflection coefficients from
-    # the Fresnel Equations
-
-    t_list = interface_t_vec(pol, N[:, :-1, :], N[:, 1:, :], SnellThetas[:, :, :-1, :], SnellThetas[:, :, 1:, :])
-    r_list = interface_r_vec(pol, N[:, :-1, :], N[:, 1:, :], SnellThetas[:, :, :-1, :], SnellThetas[:, :, 1:, :])
-    
-    # A ist the propagation term for matrix optic and holds the appropriate accumulated phase for the thickness
-    # of each layer
-    A = torch.exp(1j * delta)
-    F = r_list[:, :, :, 1:]
-    
-    # M_list holds the transmission and reflection matrices from matrix-optics 
-    
-    M_list = torch.zeros((num_stacks, num_angles, num_wavelengths, num_layers, 2, 2), dtype=torch.complex128, device=device)
-    M_list[:, :, :, 1:-1, 0, 0] = torch.einsum('shji,sjhi->sjhi', 1 / (A + np.finfo(float).eps), 1 / t_list[:, :, :, 1:])
-    M_list[:, :, :, 1:-1, 0, 1] = torch.einsum('shji,sjhi->sjhi', 1 / (A + np.finfo(float).eps), F / t_list[:, :, :, 1:])
-    M_list[:, :, :, 1:-1, 1, 0] = torch.einsum('shji,sjhi->sjhi', A, F / t_list[:, :, :, 1:])
-    M_list[:, :, :, 1:-1, 1, 1] = torch.einsum('shji,sjhi->sjhi', A, 1 / t_list[:, :, :, 1:])
-    Mtilde = torch.empty((num_stacks, num_angles, num_wavelengths, 2, 2), dtype=torch.complex128, device=device)
-    Mtilde[:, :, :] = make_2x2_tensor(1, 0, 0, 1, dtype=torch.complex128)
-
-    # contract the M_list matrix along the dimension of the layers, all
-    for i in range(1, num_layers - 1):
-        Mtilde = torch.einsum('sijkl,sijlm->sijkm', Mtilde, M_list[:, :, :, i])
-
-    # M_r0 accounts for the first and last stack where the translation coefficients are 1
-    # todo: why compute separately?
-    M_r0 = torch.empty((num_stacks, num_angles, num_wavelengths, 2, 2), dtype=torch.complex128, device=device)
-    M_r0[:, :, :, 0, 0] = 1
-    M_r0[:, :, :, 0, 1] = r_list[:, :, :, 0]
-    M_r0[:, :, :, 1, 0] = r_list[:, :, :, 0]
-    M_r0[:, :, :, 1, 1] = 1
-    M_r0 = torch.einsum('sijkl,sij->sijkl', M_r0, 1 / t_list[:, :, :, 0])
-
-    Mtilde = torch.einsum('shijk,shikl->shijl', M_r0, Mtilde)
-
-    # Net complex transmission and reflection amplitudes
-    r = Mtilde[:, :, :, 1, 0] / (Mtilde[:, :, :, 0, 0] + np.finfo(float).eps)
-    t = 1 / (Mtilde[:, :, :, 0, 0] + np.finfo(float).eps)
-
-    # Net transmitted and reflected power, as a proportion of the incoming light
-    # power.
-    R = R_from_r_vec(r)
-    T = T_from_t_vec(pol, t, N[:, 0], N[:, -1], SnellThetas[:, :, 0], SnellThetas[:, :, -1])
-
-    if squeezed and r.shape[0] == 1:
-        r = torch.reshape(r, (r.shape[1], r.shape[2]))
-        R = torch.reshape(R, (R.shape[1], R.shape[2]))
-        T = torch.reshape(T, (T.shape[1], T.shape[2]))
-        t = torch.reshape(t, (t.shape[1], t.shape[2]))
-
-    if return_numpy:
-        r = converter2numpy(r)
-        t = converter2numpy(t)
-        R = converter2numpy(R)
-        T = converter2numpy(T)
-
-    if timer:
-        total_time = time.time() - starttime
-        return {'r': r, 't': t, 'R': R, 'T': T}, [push_time, total_time]
+    # The numerical core uses cos(theta) everywhere: in kz, the Fresnel coefficients, and
+    # transmitted power. It therefore does not need to construct theta with asin. The private
+    # angle argument remains as a compatibility fallback for older internal callers.
+    optical_stacks = Theta.shape[0] if Theta.ndim == 3 else N.shape[0]
+    snell_shape = (optical_stacks, num_angles, num_layers, num_wavelengths)
+    if _snell_thetas is not None:
+        assert _snell_thetas.shape == snell_shape
+    if _snell_cosines is None:
+        if _snell_thetas is None:
+            cos_SnellThetas = SnellLaw_cosines_vectorized(N, Theta, validate=_validate)
+        else:
+            cos_SnellThetas = select_forward_cosines(
+                N, torch.cos(_snell_thetas), validate=_validate
+            )
     else:
-        return {'r': r, 't': t, 'R': R, 'T': T}
+        assert _snell_cosines.shape == snell_shape
+        cos_SnellThetas = select_forward_cosines(
+            N, _snell_cosines, validate=_validate
+        )
 
-def SnellLaw_vectorized(n, th):
+    result = _coherent_response(
+        pol, N, T, lambda_vacuum, cos_SnellThetas, validate=_validate
+    )
+    if squeezed:
+        result = {key: value.squeeze(0) for key, value in result.items()}
+    if return_numpy:
+        result = {key: converter2numpy(value) for key, value in result.items()}
+    if timer:
+        return result, [push_time, time.time() - starttime]
+    return result
+
+
+def _coherent_response(pol, n, thickness, wavelengths, cosines, *, validate, bidirectional=False):
+    """Solve a coherent stack with already-selected boundary cosines.
+
+    Embedded stacks use the same phase factors and Fresnel numerators in both
+    directions. Only the incident side of each interface and the order change.
     """
-    return list of angle theta in each layer based on angle th_0 in layer 0,
-    using Snell's law. n_list is index of refraction of each layer. Note that
-    "angles" may be complex!!
+    n_cos = n[:, None] * cosines
+    # Exclude the edge thicknesses before multiplying to keep infinities out of autograd.
+    phase_scale = thickness[:, None, 1:-1, None] * (2 * np.pi / wavelengths)
+    delta = n_cos[:, :, 1:-1] * phase_scale
+    if not validate or torch.any(delta.imag > 35.):
+        delta = torch.complex(delta.real, delta.imag.clamp(max=35.))
+        if validate:
+            warn('Opacity warning. The imaginary part of the phase thickness is clamped to 35 for numerical stability.\n'
+                 'You might encounter problems with gradient computation...')
+
+    propagation = torch.exp(1j * delta)
+    del delta, phase_scale
+    diagonal, off_diagonal = _interface_transfer_coefficients(pol, n, cosines, n_cos)
+    if pol == 's':
+        flux_in, flux_out = n_cos[:, :, 0].real, n_cos[:, :, -1].real
+    else:
+        # Lossy media require the conjugated cosine for p-polarized power.
+        flux_in = (n[:, None, 0] * cosines[:, :, 0].conj()).real
+        flux_out = (n[:, None, -1] * cosines[:, :, -1].conj()).real
+
+    if bidirectional:
+        # Each interface contributes 1/(2 n_i cos(theta_i)) on its incident side.
+        # Every interior layer supplies this factor exactly once in either direction.
+        # Attach it to propagation so only the entrance factor depends on direction.
+        scale = (2 * n_cos).reciprocal()
+        interior = scale[:, :, 1:-1]
+        inverse_phase = ((propagation + EPSILON).reciprocal() * interior).unbind(2)
+        phase = (propagation * interior).unbind(2)
+        del propagation
+        forward = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal)
+        backward = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal, reverse=True)
+        del phase, inverse_phase, diagonal, off_diagonal
+        forward = _coherent_result(forward, flux_in, flux_out, scale[:, :, 0])
+        backward = _coherent_result(backward, flux_out, flux_in, scale[:, :, -1])
+        return forward, backward
+
+    scale = (2 * n_cos[:, :, :-1]).reciprocal()
+    diagonal = diagonal * scale
+    off_diagonal = off_diagonal * scale
+    del scale
+    if n.shape[1] == 2:
+        # A bare interface has no propagation step to introduce the thickness batch.
+        diagonal = diagonal.expand(thickness.shape[0], -1, -1, -1)
+    phase = propagation.unbind(2)
+    inverse_phase = (propagation + EPSILON).reciprocal().unbind(2)
+    column = _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal)
+    return _coherent_result(column, flux_in, flux_out)
+
+
+def _interface_transfer_coefficients(pol, n, cosines, n_cos):
+    """Shared numerators of 1/t and r/t, before division by 2 n_i cos(theta_i)."""
+    if pol == 's':
+        left = n_cos[:, :, :-1]
+        right = n_cos[:, :, 1:]
+    elif pol == 'p':
+        left = n[:, None, 1:] * cosines[:, :, :-1]
+        right = n[:, None, :-1] * cosines[:, :, 1:]
+    else:
+        raise ValueError("Polarization must be 's' or 'p'")
+    return left + right, left - right
+
+
+def _coherent_transfer_column(phase, inverse_phase, diagonal, off_diagonal, reverse=False):
+    """Apply the transfer product to (1, 0) from the exit medium back to the entrance."""
+    diagonal = diagonal.unbind(2)
+    off_diagonal = off_diagonal.unbind(2)
+    if reverse:
+        # Reverse tuples of layer views, without flipping the underlying tensors.
+        diagonal, off_diagonal = diagonal[::-1], off_diagonal[::-1]
+        phase, inverse_phase = phase[::-1], inverse_phase[::-1]
+
+    forward, backward = diagonal[-1], off_diagonal[-1]
+    for i in reversed(range(len(phase))):
+        forward = inverse_phase[i] * forward
+        backward = phase[i] * backward
+        forward, backward = (
+            diagonal[i] * forward + off_diagonal[i] * backward,
+            off_diagonal[i] * forward + diagonal[i] * backward,
+        )
+
+    # Reversing each interface negates its off-diagonal entries. The sign
+    # changes cancel in the product except on the reflected amplitude.
+    return forward, -backward if reverse else backward
+
+
+def _coherent_result(column, flux_in, flux_out, scale=None):
+    forward, backward = column
+    if scale is not None:
+        forward, backward = forward * scale, backward * scale
+    denominator = forward + EPSILON
+    r = backward / denominator
+    t = denominator.reciprocal()
+    return {'r': r, 't': t, 'R': R_from_r_vec(r),
+            'T': _complex_abs_squared(t) * flux_out / flux_in}
+
+
+def _snell_sines(n, th):
+    """Apply Snell's law and return ``sin(theta)`` in every layer.
+
+    Snell's law states ``n_0 sin(theta_0) = n_j sin(theta_j)``. The left-hand side is
+    fixed by the injection medium, so division by each layer index produces the complete
+    ``[stack, angle, layer, wavelength]`` grid without calculating any angles.
+
+    ``th`` is normally the one-dimensional incident-angle grid. The three-dimensional form
+    ``[stack, angle, wavelength]`` is retained for an embedded substack whose injection angle
+    is dispersive.
     """
-    # Important that the arcsin here is numpy.lib.scimath.arcsin, not
-    # numpy.arcsin! (They give different results e.g. for arcsin(2).)
+    if th.ndim == 1:
+        return torch.einsum('hk,j,hik->hjik', n[:, 0], torch.sin(th), 1 / n)
+    if th.ndim == 3:
+        return n[:, 0, None, None, :] * torch.sin(th[:, :, None, :]) / n[:, None]
+    raise AssertionError(
+        'Theta is not of shape [A] (1d) or [S x A x W] (3d), as it is of shape '
+        + str(tuple(th.shape))
+    )
+
+
+def _snell_cosine_squared(sines):
+    """Compute 1 - sin² with the signed zero needed by the complex square root."""
+    square = sines * sines
+    real = 1 - square.real
+    # Complex subtraction can lose the sign through +0 - (+0). Negation
+    # preserves it, selecting the same evanescent branch as cos(asin(sines)).
+    imag = -square.imag
+    del square
+    if imag.requires_grad or torch.autograd.forward_ad.unpack_dual(imag).tangent is not None:
+        # Preserve the solver's constant signed zero on the branch cut for
+        # both reverse and forward differentiation. Inference needs no mask.
+        imag = torch.where((real < 0) & (imag == 0), imag.detach(), imag)
+    return torch.complex(real, imag)
+
+
+def _snell_quantities(n, th, validate, return_angles):
+    """Build the Snell quantities needed by either the solver or its diagnostic output.
+
+    The solver needs only ``cos(theta_j)``. Once :func:`_snell_sines` has provided
+    ``sin(theta_j)``, the identity ``cos(theta_j)**2 = 1 - sin(theta_j)**2`` gives the
+    cosine through one complex square root. This avoids constructing ``theta_j`` with
+    ``asin`` and immediately evaluating ``cos(theta_j)`` again.
+
+    Angles are still constructed when ``return_angles`` is true because the full incoherent
+    result exposes them as ``th_list``. Both paths return a tuple ``(angles, cosines)``;
+    ``angles`` is ``None`` on the response-only path.
+    """
     if th.dtype != torch.complex128:
         warn('there is some problem with theta, the dtype is not complex')
     if n.dtype != torch.complex128:
@@ -234,60 +327,93 @@ def SnellLaw_vectorized(n, th):
     th = th if th.dtype == torch.complex128 else th.type(torch.complex128)
     n = n if n.dtype == torch.complex128 else n.type(torch.complex128)
 
-    if th.ndim == 1:
-        n0_ = torch.einsum('hk,j,hik->hjik', n[:,0], torch.sin(th), 1/n)
-    elif th.ndim == 3:
-        # A substack embedded in a dispersive multilayer has a different incident angle for
-        # every stack and wavelength. Preserve that [S x A x W] grid instead of silently
-        # reusing stack 0 / wavelength 0.
-        n0_ = n[:, 0, None, None, :] * torch.sin(th[:, :, None, :]) / n[:, None, :, :]
-    else:
+    sines = _snell_sines(n, th)
+    cosines = torch.sqrt(_snell_cosine_squared(sines))
+    angles = torch.asin(sines) if return_angles else None
+    del sines
+    if not return_angles:
+        return None, select_forward_cosines(n, cosines, validate=validate)
+
+    return select_forward_angles(n, angles, cosines, validate=validate)
+
+
+def SnellLaw_vectorized(n, th, validate=True, return_cosines=False):
+    """
+    return list of angle theta in each layer based on angle th_0 in layer 0,
+    using Snell's law. n_list is index of refraction of each layer. Note that
+    "angles" may be complex!!
+    """
+    angles, cosines = _snell_quantities(n, th, validate, return_angles=True)
+    return (angles, cosines) if return_cosines else angles
+
+
+def SnellLaw_cosines_vectorized(n, th, validate=True):
+    """Return the Snell cosine grid without paying for an intermediate angle grid."""
+    _, cosines = _snell_quantities(n, th, validate, return_angles=False)
+    return cosines
+
+def select_forward_angles(n, angles, cosines=None, validate=True):
+    """Select the physically forward branches at the two semi-infinite boundaries.
+
+    The transfer product is invariant to the branch selected in a finite interior layer, but
+    the injection and exit media must describe waves travelling away from their respective
+    boundaries. When cosines are already available, update them with the angle branch so both
+    representations remain consistent.
+    """
+    return _select_boundaries(n, angles, cosines, validate)
+
+
+def select_forward_cosines(n, cosines, validate=True):
+    """Cosine-only counterpart of :func:`select_forward_angles`.
+
+    A coherent substack may have internal layers of its parent as boundaries.
+    Check their branches once for both directions without recreating angles.
+    """
+    return _select_boundaries(n, None, cosines, validate)[1]
+
+
+def _select_boundaries(n, angles, cosines, validate):
+    # A strided view selects the two edges in one pass, so each validation
+    # reduction synchronizes with the GPU once for both boundaries.
+    edges = slice(None, None, max(1, n.shape[1] - 1))
+    theta = None if angles is None else angles[:, :, edges]
+    cosine = None if cosines is None else cosines[:, :, edges]
+    backward = is_not_forward_angle(n[:, edges], theta, cosine, validate=validate)
+    if angles is not None:
+        angles = angles.clone()
+        angles[:, :, edges] = torch.where(backward, pi - theta, theta)
+    if cosines is not None:
+        cosines = cosines.clone()
+        cosines[:, :, edges] = torch.where(backward, -cosine, cosine)
+    return angles, cosines
+
+
+def is_not_forward_angle(n, theta, cos_theta=None, validate=True):
+    """
+    Return whether a propagation branch points backwards.
+
+    The decision depends on ``n cos(theta)``, not on the angle itself. Callers may therefore
+    pass ``theta=None`` with a precomputed ``cos_theta`` on the fast path. For evanescent or
+    lossy waves the forward branch decays along +z; for propagating waves it has a positive
+    Poynting vector. See Byrnes, arXiv:1603.02720, appendix D.
+    """
+    # n has shape [stack, wavelength] or [stack, boundary, wavelength].
+    # The angle axis is inserted after stack for either representation.
+
+    diagnostic_angle = theta
+    if validate and not (n.real * n.imag >= 0).all():
+        if diagnostic_angle is None:
+            diagnostic_angle = torch.acos(cos_theta)
         raise AssertionError(
-            'Theta is not of shape [A] (1d) or [S x A x W] (3d), as it is of shape '
-            + str(tuple(th.shape))
+            "For materials with gain, it's ambiguous which beam is incoming vs outgoing. See "
+            "https://arxiv.org/abs/1603.02720 Appendix C.\n"
+            "n: " + str(n) + "   angle: " + str(diagnostic_angle)
         )
-    angles = torch.asin(n0_)
-    
-    # The first and last entry need to be the forward angle (the intermediate
-    # layers don't matter, see https://arxiv.org/abs/1603.02720 Section 5)
-
-    angles[:, :, 0] = torch.where(
-        is_not_forward_angle(n[:, 0], angles[:, :, 0]).bool(),
-        pi - angles[:, :, 0],
-        angles[:, :, 0],
-    )
-    angles[:, :, -1] = torch.where(
-        is_not_forward_angle(n[:, -1], angles[:, :, -1]).bool(),
-        pi - angles[:, :, -1],
-        angles[:, :, -1],
-    )
-
-    return angles
-
-def is_not_forward_angle(n, theta):
-    """
-    if a wave is traveling at angle theta from normal in a medium with index n,
-    calculate whether or not this is the forward-traveling wave (i.e., the one
-    going from front to back of the stack, like the incoming or outgoing waves,
-    but unlike the reflected wave). For real n & theta, the criterion is simply
-    -pi/2 < theta < pi/2, but for complex n & theta, it's more complicated.
-    See https://arxiv.org/abs/1603.02720 appendix D. If theta is the forward
-    angle, then (pi-theta) is the backward angle and vice-versa.
-    """
-    # n = [lambda]
-    # theta = [theta, lambda]
-
-    error_string = ("It's not clear which beam is incoming vs outgoing. Weird index maybe?\n"
-                    "n: " + str(n) + "   angle: " + str(theta))
-
-    # Case gain material 
-    assert (n.real * n.imag >= 0).all(), ("For materials with gain, it's ambiguous which "
-                                          "beam is incoming vs outgoing. See "
-                                          "https://arxiv.org/abs/1603.02720 Appendix C.\n"
-                                          "n: " + str(n) + "   angle: " + str(theta))
     n = n.unsqueeze(1)
-    ncostheta = torch.cos(theta) * n
-    assert ncostheta.shape == theta.shape, 'ncostheta and theta shape doesnt match'
+    cos_theta = torch.cos(theta) if cos_theta is None else cos_theta
+    ncostheta = cos_theta * n
+    expected_shape = theta.shape if theta is not None else cos_theta.shape
+    assert ncostheta.shape == expected_shape, 'ncostheta and theta shape doesnt match'
     # For evanescent decay or a lossy medium the decaying wave is the forward-moving one,
     # everywhere else it is the one with a positive Poynting vector. The Poynting vector is
     # Re[n cos(theta)] for s-polarization and Re[n cos(theta*)] for p-polarization, but the
@@ -298,17 +424,27 @@ def is_not_forward_angle(n, theta):
     evanescent = abs(ncostheta.imag) > 100 * EPSILON
     answer = torch.where(evanescent, ncostheta.imag > 0, ncostheta.real > 0)
 
-    # Case Im(n) < 0
-    assert (ncostheta.imag > -100 * EPSILON)[answer].all(), error_string
-
-    # Case Re(n) < 0
-    assert (ncostheta.real > -100 * EPSILON)[answer].all(), error_string
-    assert ((n * torch.cos(torch.conj(theta))).real > -100 * EPSILON)[answer].all(), error_string
-
-    assert (ncostheta.imag < 100 * EPSILON)[~answer].all(), error_string
-    assert (ncostheta.real < 100 * EPSILON)[~answer].all(), error_string
-    assert ((n * torch.cos(torch.conj(theta))).real < 100 * EPSILON)[~answer].all(), error_string
-    answer = (~answer).clone().detach().type(torch.float)
+    if validate:
+        tolerance = 100 * EPSILON
+        conjugate_ncostheta = (n * torch.conj(cos_theta)).real
+        valid_forward = ~answer | (
+            (ncostheta.imag > -tolerance)
+            & (ncostheta.real > -tolerance)
+            & (conjugate_ncostheta > -tolerance)
+        )
+        valid_backward = answer | (
+            (ncostheta.imag < tolerance)
+            & (ncostheta.real < tolerance)
+            & (conjugate_ncostheta < tolerance)
+        )
+        if not (valid_forward & valid_backward).all():
+            if diagnostic_angle is None:
+                diagnostic_angle = torch.acos(cos_theta)
+            raise AssertionError(
+                "It's not clear which beam is incoming vs outgoing. Weird index maybe?\n"
+                "n: " + str(n.squeeze(1)) + "   angle: " + str(diagnostic_angle)
+            )
+    answer = ~answer
 
     # for cross checking of the answer
     # answer_tmm = torch.empty_like(answer, dtype=torch.bool)
@@ -352,7 +488,7 @@ def is_not_forward_angle(n, theta):
     # torch.testing.assert_close((~answer_tmm).type(torch.float), answer)
     return answer
 
-def interface_r_vec(polarization, n_i, n_f, th_i, th_f):
+def interface_r_vec(polarization, n_i, n_f, th_i, th_f, cos_th_i=None, cos_th_f=None):
     """
     reflection amplitude (from Fresnel equations)
     polarization is either "s" or "p" for polarization
@@ -360,18 +496,20 @@ def interface_r_vec(polarization, n_i, n_f, th_i, th_f):
     th_i, th_f are (complex) propegation angle for incident and final
     (in radians, where 0=normal). "th" stands for "theta".
     """
+    cos_th_i = torch.cos(th_i) if cos_th_i is None else cos_th_i
+    cos_th_f = torch.cos(th_f) if cos_th_f is None else cos_th_f
     if polarization == 's':
-        ni_thi = torch.einsum('sij,skij->skji', n_i, torch.cos(th_i))
-        nf_thf = torch.einsum('sij,skij->skji', n_f, torch.cos(th_f))
+        ni_thi = torch.einsum('sij,skij->skji', n_i, cos_th_i)
+        nf_thf = torch.einsum('sij,skij->skji', n_f, cos_th_f)
         return (ni_thi - nf_thf) / (ni_thi + nf_thf)
     elif polarization == 'p':
-        nf_thi = torch.einsum('sij,skij->skji', n_f, torch.cos(th_i))
-        ni_thf = torch.einsum('sij,skij->skji', n_i, torch.cos(th_f))
+        nf_thi = torch.einsum('sij,skij->skji', n_f, cos_th_i)
+        ni_thf = torch.einsum('sij,skij->skji', n_i, cos_th_f)
         return (nf_thi - ni_thf) / (nf_thi + ni_thf)
     else:
         raise ValueError("Polarization must be 's' or 'p'")
 
-def interface_t_vec(polarization, n_i, n_f, th_i, th_f):
+def interface_t_vec(polarization, n_i, n_f, th_i, th_f, cos_th_i=None, cos_th_f=None):
     """
     transmission amplitude (frem Fresnel equations)
     polarization is either "s" or "p" for polarization
@@ -379,14 +517,16 @@ def interface_t_vec(polarization, n_i, n_f, th_i, th_f):
     th_i, th_f are (complex) propegation angle for incident and final
     (in radians, where 0=normal). "th" stands for "theta".
     """
+    cos_th_i = torch.cos(th_i) if cos_th_i is None else cos_th_i
+    cos_th_f = torch.cos(th_f) if cos_th_f is None else cos_th_f
     if polarization == 's':
-        ni_thi = torch.einsum('sij,skij->skji', n_i, torch.cos(th_i))
-        nf_thf = torch.einsum('sij,skij->skji', n_f, torch.cos(th_f))
+        ni_thi = torch.einsum('sij,skij->skji', n_i, cos_th_i)
+        nf_thf = torch.einsum('sij,skij->skji', n_f, cos_th_f)
         return 2 * ni_thi / (ni_thi + nf_thf)
     elif polarization == 'p':
-        nf_thi = torch.einsum('sij,skij->skji', n_f, torch.cos(th_i))
-        ni_thf = torch.einsum('sij,skij->skji', n_i, torch.cos(th_f))
-        ni_thi = torch.einsum('sij,skij->skji', n_i, torch.cos(th_i))
+        nf_thi = torch.einsum('sij,skij->skji', n_f, cos_th_i)
+        ni_thf = torch.einsum('sij,skij->skji', n_i, cos_th_f)
+        ni_thi = torch.einsum('sij,skij->skji', n_i, cos_th_i)
         return 2 * ni_thi / (nf_thi + ni_thf)
     else:
         raise ValueError("Polarization must be 's' or 'p'")
@@ -395,9 +535,15 @@ def R_from_r_vec(r):
     """
     Calculate reflected power R, starting with reflection amplitude r.
     """
-    return abs(r) ** 2
+    return _complex_abs_squared(r)
 
-def T_from_t_vec(pol, t, n_i, n_f, th_i, th_f):
+
+def _complex_abs_squared(value: torch.Tensor) -> torch.Tensor:
+    """Return ``|value|²`` without forming a magnitude or taking a square root."""
+    return value.real.square() + value.imag.square()
+
+
+def T_from_t_vec(pol, t, n_i, n_f, th_i, th_f, cos_th_i=None, cos_th_f=None):
     """
     Calculate transmitted power T, starting with transmission amplitude t.
 
@@ -416,15 +562,17 @@ def T_from_t_vec(pol, t, n_i, n_f, th_i, th_f):
     See manual for discussion of formulas
     """
 
+    cos_th_i = torch.cos(th_i) if cos_th_i is None else cos_th_i
+    cos_th_f = torch.cos(th_f) if cos_th_f is None else cos_th_f
     if pol == 's':
-        ni_thi = torch.real(torch.cos(th_i) * n_i.unsqueeze(1))
-        nf_thf = torch.real(torch.cos(th_f) * n_f.unsqueeze(1))
-        return (abs(t ** 2) * ((nf_thf) / (ni_thi)))
+        ni_thi = torch.real(cos_th_i * n_i.unsqueeze(1))
+        nf_thf = torch.real(cos_th_f * n_f.unsqueeze(1))
+        return _complex_abs_squared(t) * nf_thf / ni_thi
 
     elif pol == 'p':
-        ni_thi = torch.real(torch.conj(torch.cos(th_i)) * n_i.unsqueeze(1))
-        nf_thf = torch.real(torch.conj(torch.cos(th_f)) * n_f.unsqueeze(1))
-        return (abs(t ** 2) * ((nf_thf) / (ni_thi)))
+        ni_thi = torch.real(torch.conj(cos_th_i) * n_i.unsqueeze(1))
+        nf_thf = torch.real(torch.conj(cos_th_f) * n_f.unsqueeze(1))
+        return _complex_abs_squared(t) * nf_thf / ni_thi
 
     else:
         raise ValueError("Polarization must be 's' or 'p'")
@@ -437,7 +585,9 @@ def resolve_device(data, device: Optional[Union[str, torch.device]]) -> torch.de
     return torch.device('cpu')
 
 
-def converter2torch(data, device: Union[str, torch.device]) -> torch.Tensor:
+def converter2torch(
+    data, device: Union[str, torch.device], dtype: torch.dtype = torch.complex128
+) -> torch.Tensor:
     '''
     Checks the datatype of data to torch.tensor and moves the tensor to the device.
 
@@ -449,10 +599,17 @@ def converter2torch(data, device: Union[str, torch.device]) -> torch.Tensor:
         either 'cpu' or 'cuda'
     '''
     if torch.is_tensor(data):
-        return data.to(device=device, dtype=torch.complex128)
+        if dtype == torch.float64 and torch.is_complex(data):
+            data = data.real
+        return data.to(device=device, dtype=dtype)
     try:
         array = np.asarray(data)
-        return torch.as_tensor(array.copy(), dtype=torch.complex128, device=device)
+        if dtype == torch.float64 and np.iscomplexobj(array):
+            array = array.real
+        try:
+            return torch.as_tensor(array, dtype=dtype, device=device)
+        except (ValueError, RuntimeError):
+            return torch.as_tensor(array.copy(), dtype=dtype, device=device)
     except (TypeError, ValueError, RuntimeError) as error:
         raise ValueError('Inputs must be tensors, numpy arrays, scalars, or array-like values') from error
 
@@ -465,10 +622,14 @@ def check_inputs(N, T, lambda_vacuum, theta):
     assert N.ndim == 3, 'N is not of shape [S x L x W] (3d), as it is of dimension ' + str(N.ndim)
     # check the dimensionalities of T:
     assert T.ndim == 2, 'T is not of shape [S x L] (2d), as it is of dimension ' + str(T.ndim)
-    assert T.shape[0] == N.shape[0], 'The number of thin-films (first dimension) of N and T must coincide, \
-    \nfound N.shape=' + str(N.shape) + ' and T.shape=' + str(T.shape) + ' instead!'
+    assert N.shape[0] in (1, T.shape[0]), (
+        f'N must have one shared row or one row per thickness stack, found N.shape={N.shape} '
+        f'and T.shape={T.shape}'
+    )
     assert T.shape[1] == N.shape[1], 'The number of thin-film layers (second dimension) of N and T must coincide, \
     \nfound N.shape=' + str(N.shape) + ' and T.shape=' + str(T.shape) + ' instead!'
+    assert N.shape[1] >= 2, ('A stack must contain at least an injection and an '
+                             'exit medium')
     # check the dimensionality of Theta. The full grid is used internally for coherent
     # substacks whose injection medium is dispersive.
     assert theta.ndim in (1, 3), (
@@ -476,9 +637,9 @@ def check_inputs(N, T, lambda_vacuum, theta):
         + str(tuple(theta.shape))
     )
     if theta.ndim == 3:
-        assert theta.shape[0] == N.shape[0], (
-            'The first dimension of a Theta grid must match the number of stacks, found '
-            + str(tuple(theta.shape)) + ' and N.shape=' + str(tuple(N.shape))
+        assert theta.shape[0] in (N.shape[0], T.shape[0]), (
+            f'Theta grid must match the index or thickness batch, found theta.shape={theta.shape}, '
+            f'N.shape={N.shape} and T.shape={T.shape}'
         )
         assert theta.shape[2] == N.shape[2], (
             'The last dimension of a Theta grid must match the wavelengths, found '
@@ -500,16 +661,3 @@ def check_inputs(N, T, lambda_vacuum, theta):
     
     
     
-
-
-def make_2x2_tensor(a, b, c, d, dtype=float):
-    """
-    Makes a 2x2 numpy array of [[a,b],[c,d]]
-    Same as "numpy.array([[a,b],[c,d]], dtype=float)", but ten times faster
-    """
-    my_array = torch.empty((2, 2), dtype=dtype)
-    my_array[0, 0] = a
-    my_array[0, 1] = b
-    my_array[1, 0] = c
-    my_array[1, 1] = d
-    return my_array
