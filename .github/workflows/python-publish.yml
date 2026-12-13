@@ -52,22 +52,35 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install the project and release tools
+      - name: Install PyTorch and release tools
         run: |
           python -m pip install --upgrade pip
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install --editable . build twine
+          python -m pip install build twine
 
       - name: Build and validate distributions
         run: |
           python -m build
           python -m twine check dist/*
 
-      - name: Verify the built wheel
+      - name: Verify the installed wheel against the release tag
         run: |
-          python -m pip install --force-reinstall --no-deps dist/*.whl
-          python -c "import os; from importlib.metadata import version; assert version('tmm-fast') == os.environ['GITHUB_REF_NAME'].removeprefix('v')"
-          python -c "from tmm_fast import materials; assert materials.available() == ['Au', 'Nb2O5', 'SiO2']"
+          # Isolated mode keeps the checkout and its egg-info off the import path.
+          python -I -m pip install dist/*.whl
+          python -I - <<'PY'
+          import os
+          from importlib.metadata import version
+
+          import tmm_fast
+
+          expected = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          installed = version("tmm-fast")
+          assert installed == expected, f"Wheel version {installed} differs from release {expected}"
+          assert tmm_fast.__version__ == installed, (
+              f"tmm_fast.__version__ is {tmm_fast.__version__}, expected {installed}"
+          )
+          assert tmm_fast.materials.available() == ["Au", "Nb2O5", "SiO2"]
+          PY
 
       - name: Store distributions for publishing
         uses: actions/upload-artifact@v7

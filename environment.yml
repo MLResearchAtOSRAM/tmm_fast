@@ -8,8 +8,8 @@
 # below: conda hands that to pip as a requirements file, and those reject --group. Hence the
 # separate step above, which needs pip >= 25.1.
 #
-# pytorch-cpu keeps the ~370 MB of CUDA packages out that conda-forge would otherwise
-# pull in by default; swap it for pytorch if you want a GPU build.
+# Let conda-forge select the PyTorch build for this machine. To require CUDA,
+# use pytorch-gpu in place of pytorch. For a CPU-only install, use pytorch-cpu.
 #
 # Note that installation of the entire environment might take minutes.
 
@@ -21,7 +21,7 @@ channels:
 dependencies:
   - python>=3.9
   - numpy
-  - pytorch-cpu>1.9
+  - pytorch>1.9
   - matplotlib
   - gymnasium
 
