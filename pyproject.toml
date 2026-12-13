@@ -50,6 +50,7 @@ Publication = "https://doi.org/10.1364/JOSAA.450928"
 [dependency-groups]
 dev = [
     "pytest",
+    "pytest-benchmark>=5",
     "tmm",  # scalar reference implementation the tests compare against
     "nbmake",
     "ipykernel",
@@ -61,7 +62,7 @@ testpaths = ["tests"]
 filterwarnings = ["ignore:FigureCanvasAgg is non-interactive"]
 markers = [
     "slow: scalar reference grids and figure rendering; -m 'not slow' is the fast inner loop",
-    "performance: opt-in timing tests; use --run-performance to run",
+    "performance: opt-in solver benchmarks; use --benchmark-only or --run-performance",
 ]
 
 [tool.setuptools.packages.find]

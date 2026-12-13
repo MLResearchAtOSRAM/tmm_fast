@@ -1,13 +1,11 @@
 """Opt-in solver benchmarks with CSV and graphical reports.
 
-Run ``python -m pytest tests/test_performance.py --run-performance -s``. Torch measurements keep
+Run ``python -m pytest tests/test_performance.py --benchmark-only``. Torch measurements keep
 the inputs and outputs on the selected device. NumPy measurements include conversion to Torch and,
 for CUDA, transfer to and from the GPU. Reports are written to ``tests/render_output``.
 """
 
 import csv
-import statistics
-import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -72,23 +70,25 @@ SCENARIOS = (
              mask=((1, 2), (4, 5), (8, 9))),
 )
 
-RESULTS = []
+SCENARIO_BY_NAME = {scenario.name: scenario for scenario in SCENARIOS}
 
 
-@pytest.fixture(scope='module', autouse=True)
-def performance_session():
+@pytest.fixture(scope='module')
+def measurements():
     previous_threads = torch.get_num_threads()
     torch.set_num_threads(1)
-    RESULTS.clear()
-    yield
-    torch.set_num_threads(previous_threads)
-    if RESULTS:
-        write_reports(RESULTS)
+    results = []
+    try:
+        yield results
+    finally:
+        torch.set_num_threads(previous_threads)
+    if results:
+        write_reports(results)
 
 
-@pytest.fixture(params=SCENARIOS, ids=lambda scenario: scenario.name)
+@pytest.fixture(params=SCENARIO_BY_NAME)
 def scenario(request):
-    return request.param
+    return SCENARIO_BY_NAME[request.param]
 
 
 @pytest.fixture(params=BACKENDS)
@@ -98,6 +98,8 @@ def backend(request):
 
 @pytest.fixture(params=DEVICES)
 def device(request):
+    if request.param == 'cuda':
+        return torch.device('cuda', torch.cuda.current_device())
     return torch.device(request.param)
 
 
@@ -156,44 +158,48 @@ def solver_call(scenario, backend, device, inputs):
     )
 
 
-def synchronize(device):
-    if device.type == 'cuda':
-        torch.cuda.synchronize(device)
-
-
-def runtimes(call, device):
-    for _ in range(WARMUPS):
-        call()
-    synchronize(device)
-
-    samples = []
-    for _ in range(ROUNDS):
-        synchronize(device)
-        started = time.perf_counter()
-        call()
-        synchronize(device)
-        samples.append(time.perf_counter() - started)
-    return samples
-
-
 def check_result(result, scenario, batch_size, backend, device):
     expected_shape = (batch_size, scenario.angles, scenario.wavelengths)
-    assert result['R'].shape == expected_shape
-    if backend == 'numpy':
-        assert isinstance(result['R'], np.ndarray)
-    else:
-        assert isinstance(result['R'], torch.Tensor)
-        assert result['R'].device == device
+    for key in ('R', 'T'):
+        value = result[key]
+        assert value.shape == expected_shape
+        if backend == 'numpy':
+            assert isinstance(value, np.ndarray)
+            assert np.isfinite(value).all()
+        else:
+            assert isinstance(value, torch.Tensor)
+            assert value.device == device
+            assert torch.isfinite(value).all()
 
 
-def measure(scenario, backend, device, batch_size):
-    inputs = stack(scenario, batch_size, backend, device)
-    call = solver_call(scenario, backend, device, inputs)
-    check_result(call(), scenario, batch_size, backend, device)
-    samples = runtimes(call, device)
-    median = statistics.median(samples)
-    optical_points = batch_size * scenario.wavelengths * scenario.angles
-    return Measurement(
+@pytest.mark.parametrize('batch_size', BATCH_SIZES, ids=lambda size: f'batch{size}')
+def test_batch_throughput(benchmark, measurements, scenario, backend, device, batch_size):
+    benchmark.group = scenario.name
+    with torch.inference_mode():
+        inputs = stack(scenario, batch_size, backend, device)
+        call = solver_call(scenario, backend, device, inputs)
+
+        def cuda_call():
+            result = call()
+            torch.cuda.synchronize(device)
+            return result
+
+        # Drain input construction before timing, then wait for each GPU solve to finish.
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+        result = benchmark.pedantic(
+            cuda_call if device.type == 'cuda' else call,
+            warmup_rounds=WARMUPS, rounds=ROUNDS,
+        )
+        check_result(result, scenario, batch_size, backend, device)
+
+    if benchmark.stats is None:  # --benchmark-disable still exercises the solver once.
+        return
+
+    stats = benchmark.stats
+    median = stats['median']
+    assert np.isfinite(median) and median > 0
+    measurement = Measurement(
         scenario=scenario.name,
         solver=scenario.solver,
         backend=backend,
@@ -203,60 +209,36 @@ def measure(scenario, backend, device, batch_size):
         angles=scenario.angles,
         batch_size=batch_size,
         median_seconds=median,
-        minimum_seconds=min(samples),
-        maximum_seconds=max(samples),
+        minimum_seconds=stats['min'],
+        maximum_seconds=stats['max'],
         stacks_per_second=batch_size / median,
-        optical_points_per_second=optical_points / median,
-        samples_seconds=tuple(samples),
+        optical_points_per_second=batch_size * scenario.wavelengths * scenario.angles / median,
+        samples_seconds=tuple(stats['data']),
     )
+    benchmark.extra_info.update(
+        solver=scenario.solver, layers=scenario.layers, wavelengths=scenario.wavelengths,
+        angles=scenario.angles, stacks_per_second=measurement.stacks_per_second,
+        optical_points_per_second=measurement.optical_points_per_second,
+    )
+    print(f'\n{scenario.name}, {backend}/{device}, batch {batch_size}: '
+          f'{median * 1e3:.3f} ms, {measurement.stacks_per_second:.1f} stacks/s')
+    measurements.append(measurement)
+    check_batch_efficiency(measurements, scenario.name, backend, device.type)
 
 
-def test_batch_throughput(scenario, backend, device):
-    measurements = []
-    with torch.inference_mode():
-        for batch_size in BATCH_SIZES:
-            measurement = measure(scenario, backend, device, batch_size)
-            RESULTS.append(measurement)
-            measurements.append(measurement)
-
-    print(f'\n{scenario.name}, {backend} inputs on {device}:')
-    for result in measurements:
-        print(f'  batch {result.batch_size:>2}: '
-              f'{result.median_seconds * 1e3:>9.3f} ms '
-              f'[{result.minimum_seconds * 1e3:.3f}, '
-              f'{result.maximum_seconds * 1e3:.3f}], '
-              f'{result.stacks_per_second:>9.1f} stacks/s')
-
-    single = measurements[0].stacks_per_second
-    best_batched = max(measurements[1:], key=lambda result: result.stacks_per_second)
-    assert best_batched.stacks_per_second >= single * MINIMUM_BATCH_EFFICIENCY, (
-        f'{scenario.name} with {backend} inputs on {device} lost more than '
+def check_batch_efficiency(measurements, scenario, backend, device):
+    # A filtered run may omit any batch size. Check each group once it is complete.
+    rates = {m.batch_size: m.stacks_per_second for m in measurements
+             if (m.scenario, m.backend, m.device) == (scenario, backend, device)}
+    if len(rates) != len(BATCH_SIZES):
+        return
+    single = rates[1]
+    best = max(BATCH_SIZES[1:], key=rates.get)
+    assert rates[best] >= single * MINIMUM_BATCH_EFFICIENCY, (
+        f'{scenario} with {backend} inputs on {device} lost more than '
         f'{1 - MINIMUM_BATCH_EFFICIENCY:.0%} of singleton per-stack throughput when batched: '
-        f'{single:.1f} stacks/s at batch 1, best was {best_batched.stacks_per_second:.1f} '
-        f'stacks/s at batch {best_batched.batch_size}'
+        f'{single:.1f} stacks/s at batch 1, best was {rates[best]:.1f} stacks/s at batch {best}'
     )
-
-
-def test_gpu_speedup_is_reported():
-    if 'cuda' not in DEVICES:
-        pytest.skip('CUDA is not available')
-
-    indexed = {(result.scenario, result.backend, result.device, result.batch_size): result
-               for result in RESULTS}
-    speedups = []
-    print('\nGPU speedup (CPU median / GPU median):')
-    for scenario in SCENARIOS:
-        for backend in BACKENDS:
-            values = []
-            for batch_size in BATCH_SIZES:
-                cpu = indexed[(scenario.name, backend, 'cpu', batch_size)]
-                gpu = indexed[(scenario.name, backend, 'cuda', batch_size)]
-                values.append(cpu.median_seconds / gpu.median_seconds)
-            speedups.extend(values)
-            formatted = ', '.join(f'batch {batch}: {speedup:.2f}x'
-                                  for batch, speedup in zip(BATCH_SIZES, values))
-            print(f'  {scenario.name}, {backend}: {formatted}')
-    assert np.isfinite(speedups).all() and np.all(np.asarray(speedups) > 0)
 
 
 def write_reports(results):
@@ -295,10 +277,10 @@ def write_reports(results):
                       'performance_runtime.png', scale=1e3)
     plot_measurements(results, 'stacks_per_second', 'Throughput [stacks s⁻¹]',
                       'performance_throughput.png')
-    plot_ratio(results, numerator='numpy', denominator='torch', devices=DEVICES,
-               ylabel='Runtime ratio, NumPy/Torch []',
-               filename='performance_numpy_overhead.png')
-    plot_gpu_speedup(results)
+    plot_ratios(results, {device: (('numpy', device), ('torch', device)) for device in DEVICES},
+                'Runtime ratio, NumPy/Torch', 'performance_numpy_overhead.png')
+    plot_ratios(results, {backend: ((backend, 'cpu'), (backend, 'cuda')) for backend in BACKENDS},
+                'Speedup, CPU/GPU runtime [×]', 'performance_gpu_speedup.png')
     print(f'\nPerformance reports written to {RENDER_DIR}')
 
 
@@ -315,11 +297,14 @@ def finish_plot(figure, axes, ylabel, filename):
         axis.grid(True, which='both', alpha=.25)
         axis.set_xlabel('Batch size [stacks]')
         axis.set_ylabel(ylabel)
-    handles, labels = axes[0].get_legend_handles_labels()
+    legend = {}
+    for axis in axes:
+        handles, labels = axis.get_legend_handles_labels()
+        legend.update(zip(labels, handles))
     figure.tight_layout(rect=(0, .08, 1, 1))
-    if handles:
-        figure.legend(handles, labels, loc='lower center', bbox_to_anchor=(.5, .01),
-                      ncol=max(1, len(labels)))
+    if legend:
+        figure.legend(legend.values(), legend.keys(), loc='lower center',
+                      bbox_to_anchor=(.5, .01), ncol=len(legend))
     figure.savefig(RENDER_DIR / filename, dpi=140)
     plt.close(figure)
 
@@ -336,6 +321,9 @@ def plot_measurements(results, field, ylabel, filename, scale=1):
     figure, axes = subplot_grid()
     for axis, scenario in zip(axes, SCENARIOS):
         selected = [result for result in results if result.scenario == scenario.name]
+        if not selected:
+            axis.axis('off')
+            continue
         for backend in BACKENDS:
             for device in DEVICES:
                 line = sorted(
@@ -343,6 +331,8 @@ def plot_measurements(results, field, ylabel, filename, scale=1):
                      if result.backend == backend and result.device == device),
                     key=lambda result: result.batch_size,
                 )
+                if not line:
+                    continue
                 axis.plot([result.batch_size for result in line],
                           [getattr(result, field) * scale for result in line], marker='o',
                           label=f'{backend}/{device}')
@@ -351,45 +341,29 @@ def plot_measurements(results, field, ylabel, filename, scale=1):
     finish_plot(figure, axes, ylabel, filename)
 
 
-def plot_ratio(results, numerator, denominator, devices, ylabel, filename):
-    indexed = {(result.scenario, result.backend, result.device, result.batch_size): result
-               for result in results}
+def plot_ratios(results, pairs, ylabel, filename):
+    medians = {(m.scenario, m.backend, m.device, m.batch_size): m.median_seconds
+               for m in results}
     figure, axes = subplot_grid()
     for axis, scenario in zip(axes, SCENARIOS):
-        for device in devices:
-            ratios = []
-            for batch_size in BATCH_SIZES:
-                top = indexed[(scenario.name, numerator, device, batch_size)]
-                bottom = indexed[(scenario.name, denominator, device, batch_size)]
-                ratios.append(top.median_seconds / bottom.median_seconds)
-            axis.plot(BATCH_SIZES, ratios, marker='o', label=device)
-        axis.axhline(1, color='black', linewidth=1, linestyle='--')
-        axis.set_title(scenario_title(scenario), fontsize=10)
-    finish_plot(figure, axes, ylabel, filename)
-
-
-def plot_gpu_speedup(results):
-    figure, axes = subplot_grid()
-    if 'cuda' not in DEVICES:
-        for axis in axes:
+        for label, (numerator, denominator) in pairs.items():
+            ratios = {}
+            for batch in BATCH_SIZES:
+                top = medians.get((scenario.name, *numerator, batch))
+                bottom = medians.get((scenario.name, *denominator, batch))
+                if top is not None and bottom is not None:
+                    ratios[batch] = top / bottom
+            if ratios:
+                formatted = ', '.join(f'batch {size}: {ratio:.2f}x'
+                                      for size, ratio in ratios.items())
+                print(f'{ylabel}, {scenario.name}, {label}: {formatted}')
+                axis.plot(list(ratios), list(ratios.values()), marker='o', label=label)
+        if not axis.has_data():
             axis.axis('off')
-        figure.text(.5, .5, 'CUDA was not available during this benchmark run',
-                    ha='center', va='center', fontsize=16)
-        figure.savefig(RENDER_DIR / 'performance_gpu_speedup.png', dpi=140)
-        plt.close(figure)
-        return
-
-    indexed = {(result.scenario, result.backend, result.device, result.batch_size): result
-               for result in results}
-    for axis, scenario in zip(axes, SCENARIOS):
-        for backend in BACKENDS:
-            speedups = []
-            for batch_size in BATCH_SIZES:
-                cpu = indexed[(scenario.name, backend, 'cpu', batch_size)]
-                gpu = indexed[(scenario.name, backend, 'cuda', batch_size)]
-                speedups.append(cpu.median_seconds / gpu.median_seconds)
-            axis.plot(BATCH_SIZES, speedups, marker='o', label=backend)
+            continue
         axis.axhline(1, color='black', linewidth=1, linestyle='--')
         axis.set_title(scenario_title(scenario), fontsize=10)
-    finish_plot(figure, axes, 'Speedup, CPU/GPU runtime [×]',
-                'performance_gpu_speedup.png')
+    if not any(axis.has_data() for axis in axes):
+        figure.text(.5, .5, 'No matching measurements for this comparison',
+                    ha='center', va='center', fontsize=16)
+    finish_plot(figure, axes, ylabel, filename)

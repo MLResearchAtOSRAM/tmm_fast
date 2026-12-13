@@ -302,7 +302,7 @@ def test_device_is_inferred_from_refractive_indices():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     N = torch.tensor([1.0, 1.8, 1.5], dtype=torch.complex128, device=device)
     result = coh_tmm_fast('s', N, [np.inf, 100e-9, np.inf], 0.0, 600e-9)
-    assert result['R'].device == device
+    assert result['R'].device == N.device
 
 
 def test_forward_angle_diagnostics_are_formatted_only_on_failure(monkeypatch):

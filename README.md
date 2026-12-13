@@ -68,6 +68,14 @@ conda activate tmmfast
 pip install --group dev
 ```
 
+Conda chooses a PyTorch build for your machine. On Windows, activate the environment
+or use `conda run -n tmmfast` so CUDA can find its runtime libraries. To verify GPU
+support with a complex operation used by the solvers, run
+
+```sh
+conda run -n tmmfast python -c "import torch; print(torch.cuda.get_device_name()); print(torch.ones(1, device='cuda', dtype=torch.complex128).sin())"
+```
+
 Without conda, the same from a checkout:
 
 ```sh
@@ -75,6 +83,33 @@ pip install -e . --group dev
 ```
 
 `--group` needs pip >= 25.1. Either way, `pytest tests/` then runs the suite.
+
+### Solver benchmarks
+
+The `dev` group includes pytest-benchmark. Regular test runs skip the benchmarks.
+Run these commands from the repository root to save a baseline and compare a later run
+on the same machine.
+
+```sh
+python -m pytest tests/test_performance.py --benchmark-only --benchmark-save=baseline
+python -m pytest tests/test_performance.py --benchmark-only --benchmark-compare
+```
+
+`--benchmark-compare` uses the latest saved run in `.benchmarks/`. To time a subset,
+add a filter such as `-k "mixed-coherence and torch and batch4"`. The existing
+`--run-performance` flag and `TMM_FAST_RUN_PERFORMANCE=1` also enable benchmarks
+alongside the regular tests.
+
+The suite covers four coherent workloads, an incoherent stack and a mixed-coherence
+stack at batch sizes 1, 4, 16 and 64. Each case uses one Torch thread, two warmups
+and five timed solves. Torch inputs stay on the selected device. NumPy timings include
+conversion and, when CUDA is available, transfers to and from the GPU. CUDA calls
+finish before the timer stops.
+
+Each timed run writes summary and sample CSV files and plots to `tests/render_output/`.
+The pytest-benchmark table counts solver calls per second. The CSV and benchmark JSON
+also report stacks and optical points per second based on the median. For each complete
+batch sweep, the best batched throughput must reach two thirds of single-stack throughput.
 
 ## Unified functionality of tmm_fast: Sponge PyTorch functionality for free
 Parallelized computation of reflection and transmission for coherent light spectra that traverse

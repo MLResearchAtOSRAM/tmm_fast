@@ -88,6 +88,7 @@ auto_examples/
 doc/examples/
 doc/tutorials/
 .pytest_cache/
+.benchmarks/
 .hypothesis/
 .coverage
 htmlcov/
@@ -116,5 +117,5 @@ examples/benchmarks/kaggle/nannos*
 
 # ide files
 .vscode/*
-# figures written by tests/test_gym.py
+# Test figures and benchmark reports
 tests/render_output/
